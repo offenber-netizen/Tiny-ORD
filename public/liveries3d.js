@@ -80,8 +80,10 @@ export function liveryTextures(key, liv, name, fuseLenM) {
     g.font = `${s.serif ? '600' : '800'} ${size}px ${s.serif ? 'Georgia, serif' : 'Figtree, "Helvetica Neue", Arial, sans-serif'}`
     g.fillStyle = s.tc; g.textBaseline = 'middle'
     const uT = Math.acos(-.62) / (2 * Math.PI)
+    // u runs round the body with θ and the wrap is never mirrored; each side gets its own quarter turn so the
+    // lettering stands upright (verified from both sides)
     for (const [u, rot] of [[uT, -Math.PI / 2], [1 - uT, Math.PI / 2]]) {
-      g.save(); g.translate(u * W, H * .62); g.rotate(rot); g.scale(-1, 1); g.textAlign = 'center'; g.fillText(s.title, 0, 0); g.restore()
+      g.save(); g.translate(u * W, H * .62); g.rotate(rot); g.scale(-1, -1); g.textAlign = 'center'; g.fillText(s.title, 0, 0); g.restore()
     }
   }
   const fuse = new THREE.CanvasTexture(c); fuse.colorSpace = THREE.SRGBColorSpace; fuse.anisotropy = 4

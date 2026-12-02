@@ -23,6 +23,10 @@ const nm = m => m / 1852
 // Data access. Normally the little server relays live feeds; in preview mode (a static copy with no server)
 // the page replays a recorded few minutes of real O'Hare traffic instead.
 const PREVIEW = !!window.TINYORD_PREVIEW
+// ?prof=1 records how long the main pieces of work take (read from window.tinyordProf)
+const PROF = new URLSearchParams(location.search).has('prof') ? (window.tinyordProf = {}) : null
+const prof = (name, fn) => { if (!PROF) return fn(); const s = performance.now(); try { return fn() } finally { const d = performance.now() - s, e = PROF[name] ||= { n: 0, total: 0, max: 0 }; e.n++; e.total += d; e.max = Math.max(e.max, d) } }
+window.tinyordProfWrap = prof
 let replay = null
 async function api(path) {
   if (!PREVIEW) { const r = await fetch(path, { cache: 'no-store' }); return r.json() }
@@ -351,7 +355,8 @@ function shadowVec(h) {
 }
 
 // Paints the flat airfield (no buildings) into a canvas for the 3D view's ground texture.
-function paintGround(c, cx, cy, E, detail) {
+function paintGround(c, cx, cy, E, detail) { return prof(detail ? 'paintDetail' : 'paintGround', () => paintGround_(c, cx, cy, E, detail)) }
+function paintGround_(c, cx, cy, E, detail) {
   const save = { ctx, W, H, DPR, x: cam.x, y: cam.y, s: cam.s }
   ctx = c.getContext('2d'); W = H = c.width; DPR = 1; cam.x = cx; cam.y = cy; cam.s = c.width / (2 * E)
   ctx.setTransform(1, 0, 0, 1, 0, 0)
@@ -801,7 +806,8 @@ function busiest(kind) {
   return Object.entries(c).sort((a, b) => b[1] - a[1])[0]?.[0]
 }
 
-function ingest(data) {
+function ingest(data) { return prof('ingest', () => ingest_(data)) }
+function ingest_(data) {
   const t = Date.now()
   clockSkew = 0
   const seen = new Set()
@@ -1090,11 +1096,11 @@ function frame(tp) {
 
   if (mode3d && v3) {
     zs = 1 / v3.metresPerPixel(W / 2, H / 2)
-    v3.render(t, { night, sun: params.get('sky') === 'day' ? { elev: 32, az: 215 } : params.get('sky') === 'dusk' ? { elev: 2, az: 240 } : sun(t), planes: [...planes.values(), ...gatePlanes(t)], selected, following, tv: tv.on, goal, fog: wxState.fog,
-      wxCover: wxState.cover, active: activeEnds(), trainCars: trainCars(t), cars: carList(t), bridges: bridges(t, gateOccupants(t)) })
+    prof('render3d', () => v3.render(t, { night, sun: params.get('sky') === 'day' ? { elev: 32, az: 215 } : params.get('sky') === 'dusk' ? { elev: 2, az: 240 } : sun(t), planes: [...planes.values(), ...gatePlanes(t)], selected, following, tv: tv.on, goal, fog: wxState.fog,
+      wxCover: wxState.cover, active: activeEnds(), trainCars: trainCars(t), cars: carList(t), bridges: bridges(t, gateOccupants(t)) }))
     screenTransform(); ctx.clearRect(0, 0, W, H)
     drawPrecip(dt, t, night)
-    drawLabels(t, night)
+    prof('labels', () => drawLabels(t, night))
     requestAnimationFrame(frame)
     return
   }
@@ -1829,7 +1835,8 @@ function overlaps(list, x, y, shape) {
   const r = Math.max(shape.len, shape.span) / 2 * .78
   return list.some(q => Math.hypot(q.dx - x, q.dy - y) < r + footprint(q))
 }
-function gatePlanes(t) {
+function gatePlanes(t) { return prof('gatePlanes', () => gatePlanes_(t)) }
+function gatePlanes_(t) {
   if (t - gateCache.at < 1000) return gateCache.list
   const hr = +chicago(t, { hour: 'numeric', hour12: false }) % 24
   const occ = hr >= 23 || hr < 6 ? .85 : hr >= 6 && hr < 9 ? .55 : .68

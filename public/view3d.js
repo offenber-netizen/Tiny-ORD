@@ -574,7 +574,7 @@ export function create(api) {
     autos.count = ci; autos.instanceMatrix.needsUpdate = true; if (autos.instanceColor) autos.instanceColor.needsUpdate = true
 
     drawBridges(state.bridges || [], night)
-    renderer.render(scene, camera)
+    ;(window.tinyordProfWrap || ((n, f) => f()))('gl.render', () => renderer.render(scene, camera))
   }
   function zoom(f) { const off = camera.position.clone().sub(controls.target); off.multiplyScalar(1 / f); off.clampLength(controls.minDistance, controls.maxDistance); rig.target = controls.target.clone(); rig.pos = controls.target.clone().add(off) }
   return {

@@ -24,16 +24,16 @@ function fuselage(len, R, y0) {
   for (const ring of rings) for (let j = 0; j <= N; j++) {
     const th = j / N * Math.PI * 2
     pos.push(Math.sin(th) * ring.r, y0 + ring.yc - Math.cos(th) * ring.r * 1.04, -len / 2 + ring.s * len)
-    uv.push(1 - j / N, ring.s)
+    uv.push(j / N, ring.s)
   }
   for (let i = 0; i < rings.length - 1; i++) for (let j = 0; j < N; j++) {
     const a = i * (N + 1) + j, b = a + 1, c = a + N + 1, d = c + 1
-    idx.push(a, c, b, b, c, d)
+    idx.push(a, b, c, b, d, c)          // counter-clockwise seen from outside, so the outer skin faces out
   }
   // close the tail
   const tip = pos.length / 3, last = rings.at(-1)
   pos.push(0, y0 + last.yc, len / 2); uv.push(.5, 1)
-  for (let j = 0; j < N; j++) idx.push((rings.length - 1) * (N + 1) + j, tip, (rings.length - 1) * (N + 1) + j + 1)
+  for (let j = 0; j < N; j++) idx.push((rings.length - 1) * (N + 1) + j, (rings.length - 1) * (N + 1) + j + 1, tip)
   const g = new THREE.BufferGeometry()
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
   g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
