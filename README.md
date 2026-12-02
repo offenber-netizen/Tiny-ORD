@@ -31,6 +31,11 @@ positions instead of timetable estimates.
 - `public/ord-map.json`, `public/ord-sim.json`: O'Hare map data, built from OpenStreetMap by `build-map.py`
   (re-run it after downloading fresh data into `data/osm.json` to update the map).
 
+## 3D
+
+The map opens in 3D (Three.js, loaded from jsDelivr): drag to pan, right-drag or two-finger drag to tilt and
+rotate, scroll or pinch to zoom. The 2D button switches to the flat map; `?view=2d` opens flat.
+
 ## Fun stuff
 
 URL options: `?sky=night|dusk|day`, `?wx=snow|rain|fog|clear`, `?tv` (start in TV mode), `#UA1147` (jump to a flight).

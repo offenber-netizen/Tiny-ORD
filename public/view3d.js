@@ -1,0 +1,460 @@
+// Tiny ORD in 3D: the illustrated airfield as a ground texture, extruded buildings, 3D aircraft in airline colours,
+// a ring of clouds, and night lighting. World units are metres: x east, y up, z south (z = -north).
+import * as THREE from 'three'
+import { MapControls } from 'three/addons/controls/MapControls.js'
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
+
+const V = (x, n, h = 0) => new THREE.Vector3(x, h, -n)
+const ALT_K = 0.42                     // altitude is squashed so departures don't vanish off the top of the view
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v))
+
+export function create(api) {
+  const { MAP, rwys, lights, CENTER, R } = api
+  const el = document.createElement('canvas')
+  el.id = 'gl'
+  el.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;display:block'
+  document.body.prepend(el)
+  const renderer = new THREE.WebGLRenderer({ canvas: el, antialias: true, powerPreference: 'high-performance' })
+  renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2))
+  renderer.outputColorSpace = THREE.SRGBColorSpace
+  const scene = new THREE.Scene()
+  const camera = new THREE.PerspectiveCamera(38, 1, 5, 120000)
+  const controls = new MapControls(camera, api.inputEl)
+  controls.enableDamping = true; controls.dampingFactor = 0.12
+  controls.maxPolarAngle = 1.38; controls.minDistance = 60; controls.maxDistance = 26000
+  controls.screenSpacePanning = false; controls.zoomSpeed = 1.2
+  controls.addEventListener('start', () => api.onUserMove())
+
+  // ---------- light ----------
+  const hemi = new THREE.HemisphereLight(0xe8f0ff, 0x8a8470, 1.1)
+  const sunL = new THREE.DirectionalLight(0xfff4e0, 1.6)
+  scene.add(hemi, sunL, sunL.target)
+  scene.fog = new THREE.Fog(0xdfe5ea, 8000, 30000)
+
+  // ---------- ground ----------
+  const E = R * 1.4                                     // half-size of the textured square
+  const texSize = Math.min(4096, renderer.capabilities.maxTextureSize)
+  const groundCanvas = document.createElement('canvas'); groundCanvas.width = groundCanvas.height = texSize
+  const groundTex = new THREE.CanvasTexture(groundCanvas)
+  groundTex.colorSpace = THREE.SRGBColorSpace; groundTex.anisotropy = renderer.capabilities.getMaxAnisotropy()
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(2 * E, 2 * E).rotateX(-Math.PI / 2), new THREE.MeshLambertMaterial({ map: groundTex }))
+  ground.position.copy(V(CENTER[0], CENTER[1]))
+  scene.add(ground)
+  let groundKey = ''
+  function paintGround() {
+    const key = api.groundKey()
+    if (key === groundKey) return
+    groundKey = key
+    api.paintGround(groundCanvas, CENTER[0], CENTER[1], E)
+    groundTex.needsUpdate = true
+  }
+  // a sharper patch of ground repainted around wherever the camera is looking, for close-ups
+  const DET = 900, detCanvas = document.createElement('canvas'); detCanvas.width = detCanvas.height = Math.min(2048, texSize)
+  const detTex = new THREE.CanvasTexture(detCanvas)
+  detTex.colorSpace = THREE.SRGBColorSpace; detTex.anisotropy = renderer.capabilities.getMaxAnisotropy()
+  const detail = new THREE.Mesh(new THREE.PlaneGeometry(2 * DET, 2 * DET).rotateX(-Math.PI / 2), new THREE.MeshLambertMaterial({ map: detTex, transparent: true, depthWrite: false }))
+  detail.renderOrder = 1; detail.position.y = .05; detail.visible = false; scene.add(detail)
+  let detAt = null, detKey = '', detBusy = 0
+  function paintDetail(force) {
+    const t = controls.target, camD = camera.position.distanceTo(t)
+    if (camD > 2600) { detail.visible = false; return }
+    const need = force || !detAt || Math.hypot(t.x - detAt[0], -t.z - detAt[1]) > DET * .35 || detKey !== groundKey
+    if (!need || performance.now() - detBusy < 250) { detail.visible = !!detAt; return }
+    detBusy = performance.now(); detAt = [t.x, -t.z]; detKey = groundKey
+    api.paintGround(detCanvas, detAt[0], detAt[1], DET, true)
+    const g = detCanvas.getContext('2d')
+    g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = 'destination-out'
+    const N = detCanvas.width, gr = g.createRadialGradient(N / 2, N / 2, N * .36, N / 2, N / 2, N / 2)
+    gr.addColorStop(0, 'rgba(0,0,0,0)'); gr.addColorStop(1, 'rgba(0,0,0,1)')
+    g.fillStyle = gr; g.fillRect(0, 0, N, N); g.globalCompositeOperation = 'source-over'
+    detTex.needsUpdate = true
+    detail.position.set(detAt[0], .05, -detAt[1]); detail.visible = true
+  }
+
+  // the world beyond the island: a sea of cloud tops
+  const under = new THREE.Mesh(new THREE.CircleGeometry(90000, 64).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xe3e8ec }))
+  under.position.set(CENTER[0], -30, -CENTER[1]); scene.add(under)
+
+  // ---------- buildings ----------
+  function hash(n) { n = Math.sin(n * 12.9898) * 43758.5453; return n - Math.floor(n) }
+  function extrude(features, height, maxR) {
+    const geos = []
+    features.forEach((f, i) => {
+      const p = f.p
+      if (p.length < 4) return
+      const cx = p[0][0], cy = p[0][1]
+      if (Math.hypot(cx - CENTER[0], cy - CENTER[1]) > maxR) return
+      const shape = new THREE.Shape()
+      shape.moveTo(p[0][0], p[0][1])
+      for (let k = 1; k < p.length - 1; k++) shape.lineTo(p[k][0], p[k][1])
+      const g = new THREE.ExtrudeGeometry(shape, { depth: height(f, i), bevelEnabled: false })
+      g.rotateX(-Math.PI / 2)
+      geos.push(g.toNonIndexed ? g : g)
+    })
+    if (!geos.length) return null
+    const merged = mergeGeometries(geos.map(g => { g.deleteAttribute('uv'); return g }))
+    merged.computeVertexNormals()
+    return merged
+  }
+  const mats = {
+    building: new THREE.MeshLambertMaterial({ color: 0xdad5cc }),
+    terminal: new THREE.MeshLambertMaterial({ color: 0xf2f4f5, emissive: 0xffc98a, emissiveIntensity: 0 }),
+    hangar: new THREE.MeshLambertMaterial({ color: 0xc8d0d8 }),
+  }
+  const blds = [
+    ['building', extrude(MAP.building, (f, i) => 5 + hash(i) * 11, R * 1.35)],
+    ['terminal', extrude(MAP.terminal, (f, i) => /Rotunda|Hall/.test(f.n || '') ? 20 : 15, R * 2)],
+    ['hangar', extrude(MAP.hangar, () => 24, R * 2)],
+  ]
+  for (const [k, g] of blds) if (g) scene.add(new THREE.Mesh(g, mats[k]))
+  // the control tower in the middle of the field
+  const tower = new THREE.Group()
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(4, 6, 80, 12), new THREE.MeshLambertMaterial({ color: 0xe9e4dc }))
+  shaft.position.y = 40
+  const cab = new THREE.Mesh(new THREE.CylinderGeometry(11, 8, 10, 12), new THREE.MeshLambertMaterial({ color: 0x2d4a5e, emissive: 0x7fd0ff, emissiveIntensity: 0 }))
+  cab.position.y = 85
+  const cap = new THREE.Mesh(new THREE.CylinderGeometry(12, 12, 2, 12), new THREE.MeshLambertMaterial({ color: 0xf2f2f2 }))
+  cap.position.y = 91
+  tower.add(shaft, cab, cap); tower.position.copy(V(-560, 620)); scene.add(tower)
+
+  // ---------- glow sprites & night lights ----------
+  const glowTex = (() => {
+    const c = document.createElement('canvas'); c.width = c.height = 64
+    const g = c.getContext('2d'), gr = g.createRadialGradient(32, 32, 0, 32, 32, 32)
+    gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(.2, 'rgba(255,255,255,.8)'); gr.addColorStop(.5, 'rgba(255,255,255,.18)'); gr.addColorStop(1, 'rgba(255,255,255,0)')
+    g.fillStyle = gr; g.fillRect(0, 0, 64, 64)
+    const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t
+  })()
+  const pointSets = []
+  function points(list, color, size, h, filter = () => true) {
+    const arr = []
+    for (const q of list) if (filter(q)) arr.push(q[0], h, -q[1])
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3))
+    const m = new THREE.PointsMaterial({ color, size, map: glowTex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, sizeAttenuation: true, opacity: 0 })
+    const pts = new THREE.Points(g, m); pts.renderOrder = 2; scene.add(pts)
+    pointSets.push({ pts, size }); return pts
+  }
+  const xmas = new Date().getMonth() === 11
+  points(lights.edge, 0xfff6e0, 15, 0.6, q => !q[2]); points(lights.edge, 0xffd27a, 15, 0.6, q => q[2])
+  points(lights.center, 0xffffff, 5, 0.3, q => !q[2]); points(lights.center, 0xff3b3b, 5, 0.3, q => q[2])
+  points(lights.thr, 0x3dff8c, 14, 0.6); points(lights.end, 0xff3030, 14, 0.6)
+  points(lights.taxi, 0x40ff90, 5, 0.3)
+  points(lights.flood, 0xff9a40, 26, 20)
+  points(lights.road, 0xff9a3c, 14, 9)
+  points(lights.window, 0xffcf8a, 3.6, 9, q => !xmas || q[2] >= .35)
+  if (xmas) { points(lights.window, 0xff4040, 4, 11, q => q[2] < .17); points(lights.window, 0x40e070, 4, 11, q => q[2] >= .17 && q[2] < .35) }
+
+  // approach lights and the sequenced flasher, rebuilt when the landing runways change
+  const appr = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ color: 0xffffff, size: 10, map: glowTex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0 }))
+  const rabbit = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ color: 0xcfe6ff, size: 40, map: glowTex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0 }))
+  scene.add(appr, rabbit)
+  let apprKey = '', apprEnds = []
+  function setApproach(active) {
+    const key = active.arr.map(e => e.r.name + e.atA).join()
+    if (key === apprKey) return
+    apprKey = key; apprEnds = active.arr
+    const arr = []
+    for (const e of active.arr) {
+      const r = e.r, sg = e.atA ? -1 : 1, p = e.atA ? r.a : r.b, nx = -r.uy, ny = r.ux
+      for (let d = 60; d <= 900; d += 30) {
+        const x = p[0] + r.ux * d * sg, y = p[1] + r.uy * d * sg
+        arr.push(x, 2, -y)
+        if (d % 300 === 0) for (let q = -15; q <= 15; q += 5) arr.push(x + nx * q, 2, -(y + ny * q))
+      }
+    }
+    appr.geometry.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3))
+    rabbit.geometry.setAttribute('position', new THREE.Float32BufferAttribute(new Array(active.arr.length * 3).fill(0), 3))
+  }
+
+  // ---------- clouds ----------
+  const puffTex = (() => {
+    const c = document.createElement('canvas'); c.width = c.height = 128
+    const g = c.getContext('2d')
+    let s = 11; const r = () => ((s = s * 16807 % 2147483647) / 2147483647)
+    for (let i = 0; i < 14; i++) {
+      const x = 34 + r() * 60, y = 40 + r() * 50, rad = 18 + r() * 26
+      const gr = g.createRadialGradient(x, y, 0, x, y, rad)
+      gr.addColorStop(0, 'rgba(255,255,255,.7)'); gr.addColorStop(.55, 'rgba(255,255,255,.32)'); gr.addColorStop(1, 'rgba(255,255,255,0)')
+      g.fillStyle = gr; g.beginPath(); g.arc(x, y, rad, 0, 7); g.fill()
+    }
+    const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t
+  })()
+  const cloudMats = [0xffffff, 0xeef2f5, 0xdde3e8].map(c => new THREE.SpriteMaterial({ map: puffTex, color: c, transparent: true, depthWrite: false, fog: true }))
+  const clouds = new THREE.Group(); scene.add(clouds)
+  let cloudKey = ''
+  function buildClouds() {
+    const wx = api.wx(), key = Math.round(wx.cover * 4) + ':' + (wx.fog > .3)
+    if (key === cloudKey) return
+    cloudKey = key
+    clouds.clear()
+    const inner = R * (1.12 - wx.cover * .1 - (wx.fog > .3 ? .08 : 0))
+    let s = 7; const r = () => ((s = s * 16807 % 2147483647) / 2147483647)
+    for (let i = 0; i < 700; i++) {
+      const a = r() * Math.PI * 2, t = Math.pow(r(), 1.3), d = inner * (0.97 + t * 1.5)
+      const sp = new THREE.Sprite(cloudMats[(r() * 3) | 0])
+      const size = (700 + r() * 1300) * (0.7 + t * .8)
+      sp.scale.set(size, size * .62, 1)
+      sp.position.set(CENTER[0] + Math.cos(a) * d, 60 + r() * 380 + t * 260, -(CENTER[1] + Math.sin(a) * d))
+      sp.userData.a = a; sp.userData.d = d
+      clouds.add(sp)
+    }
+  }
+
+  // ---------- aircraft ----------
+  const matCache = new Map()
+  const mat = (c, emissive = 0) => {
+    const k = c + ':' + emissive
+    if (!matCache.has(k)) matCache.set(k, new THREE.MeshLambertMaterial({ color: c, emissive: c, emissiveIntensity: emissive }))
+    return matCache.get(k)
+  }
+  const geoCache = new Map()
+  function planeGeos(sh) {
+    if (geoCache.has(sh.cls)) return geoCache.get(sh.cls)
+    const { len: L0, span, body: bw, mount, sweep, eng } = sh
+    const L = L0 / 2, S = span / 2
+    const body = [], wing = [], tail = [], engs = []
+    if (mount === 'rotor') {
+      body.push(new THREE.SphereGeometry(1, 14, 10).scale(bw * .6, bw * .6, L * .35).translate(0, 1.5, -1))
+      tail.push(new THREE.CylinderGeometry(.35, .2, L * .9, 6).rotateX(Math.PI / 2).translate(0, 1.9, L * .45))
+      wing.push(new THREE.CylinderGeometry(S, S, .15, 24).translate(0, 3.1, -1))
+      const g = { body: mergeGeometries(body), wing: mergeGeometries(wing), tail: mergeGeometries(tail), eng: null, rotor: true, L, S, bw }
+      geoCache.set(sh.cls, g); return g
+    }
+    const y0 = bw * .5 + .8                               // fuselage centre height when on wheels
+    body.push(new THREE.CylinderGeometry(bw / 2, bw / 2, L * 1.35, 14).rotateX(Math.PI / 2).translate(0, y0, -L * .05))
+    body.push(new THREE.SphereGeometry(bw / 2, 14, 10).scale(1, 1, 1.9).translate(0, y0, -L * .72))
+    body.push(new THREE.ConeGeometry(bw / 2, L * .38, 14).rotateX(Math.PI / 2).translate(0, y0 + bw * .12, L * .81))
+    // wings: same planform as the 2D drawing, as a thin slab
+    const chord = Math.max(bw * 1.25, L0 * .13), sw = sweep * S * .45, wr = -L * .02
+    const ws = new THREE.Shape()
+    ws.moveTo(-bw * .45, -(wr - chord * .55)); ws.lineTo(-S, -(wr + sw - chord * .12)); ws.lineTo(-S, -(wr + sw + chord * .1))
+    ws.lineTo(-bw * .45, -(wr + chord * .45)); ws.lineTo(bw * .45, -(wr + chord * .45)); ws.lineTo(S, -(wr + sw + chord * .1))
+    ws.lineTo(S, -(wr + sw - chord * .12)); ws.lineTo(bw * .45, -(wr - chord * .55)); ws.closePath()
+    const wingY = mount === 'prop' ? y0 + bw * .38 : y0 - bw * .28
+    wing.push(new THREE.ExtrudeGeometry(ws, { depth: Math.max(.3, bw * .08), bevelEnabled: false }).rotateX(-Math.PI / 2).translate(0, wingY, 0))
+    // fin
+    const finH = Math.max(bw * 1.6, L0 * .16), fs = new THREE.Shape()
+    fs.moveTo(-L * .52, 0); fs.lineTo(-L * .97, 0); fs.lineTo(-L * 1.0, finH); fs.lineTo(-L * .85, finH); fs.closePath()
+    tail.push(new THREE.ExtrudeGeometry(fs, { depth: Math.max(.25, bw * .06), bevelEnabled: false }).rotateY(Math.PI / 2).translate(0, y0 + bw * .3, 0))
+    // tailplane (on top of the fin for T-tails)
+    const ht = S * .35, hs = new THREE.Shape(), ty = L * .82
+    hs.moveTo(-bw * .3, -(ty - chord * .32)); hs.lineTo(-ht, -(ty + sweep * ht * .35)); hs.lineTo(-ht, -(ty + sweep * ht * .35 + chord * .2))
+    hs.lineTo(ht, -(ty + sweep * ht * .35 + chord * .2)); hs.lineTo(ht, -(ty + sweep * ht * .35)); hs.lineTo(bw * .3, -(ty - chord * .32)); hs.closePath()
+    const tY = mount === 'tail' ? y0 + bw * .3 + finH : y0 + bw * .05
+    wing.push(new THREE.ExtrudeGeometry(hs, { depth: .25, bevelEnabled: false }).rotateX(-Math.PI / 2).translate(0, tY, mount === 'tail' ? L * .12 : 0))
+    // engines
+    const er = Math.max(bw * .24, .6), el = Math.max(L0 * .1, 2.2)
+    const nac = (x, y, z, r = er, l = el) => engs.push(new THREE.CylinderGeometry(r, r * .9, l, 12).rotateX(Math.PI / 2).translate(x, y, z))
+    if (mount === 'wing') for (const f of eng === 4 ? [.36, .66] : [.36]) for (const s of [-1, 1]) nac(s * S * f, wingY - er * .9, wr + sw * f - chord * .55)
+    else if (mount === 'prop') for (const s of [-1, 1]) nac(s * S * .33, wingY, wr - chord * .2, er * .8, chord * 1.4)
+    else if (mount === 'tail') for (const s of [-1, 1]) nac(s * (bw * .5 + er * 1.1), y0 + bw * .2, L * .5)
+    else if (mount === 'nose') nac(0, y0, -L * .95, bw * .3, 1)
+    const g = { body: mergeGeometries(body.map(g => (g.index ? (g.index ? g.toNonIndexed() : g) : g))), wing: mergeGeometries(wing.map(g => (g.index ? g.toNonIndexed() : g))), tail: mergeGeometries(tail.map(g => (g.index ? g.toNonIndexed() : g))), eng: engs.length ? mergeGeometries(engs.map(g => (g.index ? g.toNonIndexed() : g))) : null, L, S, bw, y0, wingY, sw, wr, chord, finH }
+    geoCache.set(sh.cls, g); return g
+  }
+  const shadowGeo = new THREE.CircleGeometry(1, 20).rotateX(-Math.PI / 2)
+  const shadowMat = new THREE.MeshBasicMaterial({ color: 0x1e262e, transparent: true, opacity: .28, depthWrite: false })
+  const spriteMats = {}
+  const lightSprite = c => { const m = spriteMats[c] ||= new THREE.SpriteMaterial({ map: glowTex, color: c, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }); const s = new THREE.Sprite(m); s.renderOrder = 3; return s }
+  const meshes = new Map()
+  function planeMesh(p) {
+    let m = meshes.get(p.hex)
+    const key = p.shape.cls + p.liv.body + p.liv.tail
+    if (m && m.userData.key === key) return m
+    if (m) { scene.remove(m.userData.root) }
+    const g = planeGeos(p.shape), liv = p.liv
+    const model = new THREE.Group()
+    model.add(new THREE.Mesh(g.body, mat(liv.body, .08)), new THREE.Mesh(g.wing, mat(liv.wing, .05)), new THREE.Mesh(g.tail, mat(liv.tail, .08)))
+    if (g.eng) model.add(new THREE.Mesh(g.eng, mat(liv.eng, .05)))
+    if (g.rotor) model.children[1].material = new THREE.MeshLambertMaterial({ color: 0x333333, transparent: true, opacity: .35 })
+    const lightsG = new THREE.Group()
+    if (!g.rotor) {
+      const tipZ = g.wr + g.sw, tipY = g.wingY + .3
+      const red = lightSprite(0xff2a2a), green = lightSprite(0x2aff7a), white = lightSprite(0xffffff), beacon = lightSprite(0xff2020)
+      red.position.set(-g.S, tipY, tipZ); green.position.set(g.S, tipY, tipZ); white.position.set(0, g.y0 + g.bw * .1, g.L * 1.02); beacon.position.set(0, g.y0 + g.bw * .55, 0)
+      const s1 = lightSprite(0xdcecff), s2 = lightSprite(0xdcecff); s1.position.copy(red.position); s2.position.copy(green.position)
+      const land = lightSprite(0xfff8e8); land.position.set(0, g.y0 - g.bw * .3, -g.L * .9)
+      lightsG.add(red, green, white, beacon, s1, s2, land)
+      lightsG.userData = { red, green, white, beacon, s1, s2, land }
+    }
+    model.add(lightsG)
+    const shadow = new THREE.Group()
+    for (const geo of [g.body, g.wing, g.tail, g.eng]) if (geo) shadow.add(new THREE.Mesh(geo, shadowMat))
+    const ring = new THREE.Mesh(new THREE.RingGeometry(.9, 1, 48).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x41b6e6, transparent: true, opacity: .9, depthWrite: false }))
+    ring.visible = false
+    const root = new THREE.Group(); root.add(model, shadow, ring); scene.add(root)
+    m = { root, model, shadow, ring, lights: lightsG, g, userData: { key } }
+    m.userData.root = root
+    meshes.set(p.hex, m)
+    return m
+  }
+
+  // ---------- trains & road traffic (instanced boxes) ----------
+  const blueCars = new THREE.InstancedMesh(new THREE.BoxGeometry(3.1, 3.6, 14.6).translate(0, 1.8, 0), mat(0xd9dee3, .05), 120)
+  const atsCars = new THREE.InstancedMesh(new THREE.BoxGeometry(2.8, 3.2, 12).translate(0, 1.6, 0), mat(0xf4f5f6, .05), 40)
+  const autos = new THREE.InstancedMesh(new THREE.BoxGeometry(1.9, 1.5, 4.6).translate(0, .75, 0), new THREE.MeshLambertMaterial({ color: 0xffffff }), 1500)
+  for (const im of [blueCars, atsCars, autos]) { im.frustumCulled = false; scene.add(im) }
+  const tmpM = new THREE.Matrix4(), tmpQ = new THREE.Quaternion(), tmpE = new THREE.Euler(), tmpP = new THREE.Vector3(), one = new THREE.Vector3(1, 1, 1), tmpC = new THREE.Color()
+
+  // ---------- trails ----------
+  const trail = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineDashedMaterial({ color: 0x41b6e6, dashSize: 30, gapSize: 20, transparent: true, opacity: .85 }))
+  scene.add(trail)
+
+  // ---------- camera rig ----------
+  const fitDist = () => R * 1.08 / Math.tan(camera.fov * Math.PI / 360) / Math.min(1, camera.aspect)
+  function home(instant) {
+    const d = fitDist()
+    const tgt = V(CENTER[0], CENTER[1] - R * .08)
+    const pos = tgt.clone().add(new THREE.Vector3(Math.sin(-.35) * d * .62, d * .78, Math.cos(-.35) * d * .62))
+    if (instant) { controls.target.copy(tgt); camera.position.copy(pos) } else { rig.target = tgt; rig.pos = pos }
+  }
+  const rig = { target: null, pos: null, follow: null, dist: null }
+  function resize(w, h) { renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix() }
+
+  const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), hit = new THREE.Vector3()
+  const W = () => el.clientWidth, H = () => el.clientHeight
+  function project(x, n, h = 0) {
+    tmpP.set(x, h, -n).project(camera)
+    return [(tmpP.x + 1) / 2 * W(), (1 - tmpP.y) / 2 * H(), tmpP.z < 1]
+  }
+  function unproject(px, py) {
+    ndc.set(px / W() * 2 - 1, -(py / H()) * 2 + 1); ray.setFromCamera(ndc, camera)
+    return ray.ray.intersectPlane(groundPlane, hit) ? [hit.x, -hit.z] : null
+  }
+  const pxToM = (dist) => dist * 2 * Math.tan(camera.fov * Math.PI / 360) / H()
+  function metresPerPixel(px, py) { const g = unproject(px, py); if (!g) return 50; return pxToM(camera.position.distanceTo(tmpP.set(g[0], 0, -g[1]))) }
+
+  let lastT = performance.now()
+  function render(t, state) {
+    const now = performance.now(), dt = Math.min(.1, (now - lastT) / 1000); lastT = now
+    paintGround(); paintDetail(); buildClouds()
+    const { night, sun, planes, selected, following, tv, goal } = state
+    // sky and light
+    const day = 1 - night
+    const sky = new THREE.Color().setRGB(.87 * day + .05 * night, .9 * day + .07 * night, .93 * day + .14 * night, THREE.SRGBColorSpace)
+    if (state.fog > .05) sky.lerp(new THREE.Color(night > .5 ? 0x3a4250 : 0xe6eaed), state.fog * .6)
+    scene.background = sky; scene.fog.color.copy(sky)
+    const camD = camera.position.distanceTo(controls.target)
+    scene.fog.near = camD * (1.4 - state.fog * .9); scene.fog.far = camD * (5 - state.fog * 3.6) + 4000
+    const el2 = Math.max(sun.elev, 3) * Math.PI / 180, az = sun.az * Math.PI / 180
+    sunL.position.set(controls.target.x + Math.sin(az) * Math.cos(el2) * 5000, Math.sin(el2) * 5000, controls.target.z - Math.cos(az) * Math.cos(el2) * 5000)
+    sunL.target.position.copy(controls.target)
+    const warm = sun.elev > -4 && sun.elev < 10 ? 1 - Math.abs(sun.elev - 3) / 7 : 0
+    sunL.color.setRGB(1, .95 - warm * .2, .88 - warm * .35)
+    sunL.intensity = 1.9 * clamp(sun.elev / 8, 0, 1) * (1 - state.wxCover * .35)
+    hemi.intensity = .45 + 1.3 * day
+    hemi.color.setRGB(.9 * day + .35 * night, .94 * day + .42 * night, day + .7 * night)
+    mats.terminal.emissiveIntensity = .22 * night
+    cab.material.emissiveIntensity = .9 * night
+    for (const m of cloudMats) m.color.setRGB(1 - night * .8, 1 - night * .78, 1 - night * .72)
+    under.material.color.setRGB(.89 - night * .75, .91 - night * .74, .93 - night * .7)
+    clouds.rotation.y = Math.sin(t / 120000) * .02
+    // night lights scale with distance so they stay visible from far away
+    const lk = clamp(camD / 2200, .6, 3), lightA = clamp(Math.max(night, state.fog * .7) * 1.2, 0, 1)
+    for (const { pts, size } of pointSets) { pts.material.opacity = lightA; pts.material.size = size * lk; pts.visible = lightA > .02 }
+    setApproach(state.active)
+    appr.material.opacity = lightA; appr.material.size = 10 * lk
+    rabbit.material.opacity = lightA; rabbit.material.size = 40 * lk
+    if (apprEnds.length) {
+      const pos = rabbit.geometry.attributes.position, ph = (t / 500) % 1, d = 900 - ph * 840
+      apprEnds.forEach((e, i) => { const r = e.r, sg = e.atA ? -1 : 1, p = e.atA ? r.a : r.b; pos.setXYZ(i, p[0] + r.ux * d * sg, 3, -(p[1] + r.uy * d * sg)) })
+      pos.needsUpdate = true
+    }
+
+    // camera following / TV mode
+    if ((following && selected) || tv) {
+      const gx = goal.x, gy = goal.y
+      const tgt = V(gx, gy, 0)
+      if (selected && following) tgt.y = Math.max(0, selected.dalt * 0.3048 * ALT_K)
+      const prev = controls.target.clone()
+      controls.target.lerp(tgt, 1 - Math.exp(-dt * 3))
+      camera.position.add(controls.target.clone().sub(prev))
+      const wantD = clamp(600 / goal.s, 180, 9000)
+      const off = camera.position.clone().sub(controls.target)
+      const len = off.length(), nl = len + (wantD - len) * (1 - Math.exp(-dt * 1.5))
+      if (tv) off.applyAxisAngle(new THREE.Vector3(0, 1, 0), dt * .06)
+      camera.position.copy(controls.target).add(off.setLength(nl))
+    } else if (rig.target) {
+      controls.target.lerp(rig.target, 1 - Math.exp(-dt * 4)); camera.position.lerp(rig.pos, 1 - Math.exp(-dt * 4))
+      if (controls.target.distanceTo(rig.target) < 2) rig.target = null
+    }
+    controls.update()
+
+    // aircraft
+    const seen = new Set(), tanF = 2 * Math.tan(camera.fov * Math.PI / 360) / H()
+    const shK = sun.elev > 2 ? 1 / Math.tan(Math.max(sun.elev, 12) * Math.PI / 180) : 0
+    for (const p of planes) {
+      seen.add(p.hex)
+      const m = planeMesh(p), g = m.g
+      const alt = Math.max(0, p.dalt * 0.3048) * ALT_K
+      const pos = V(p.dx, p.dy, alt)
+      const dist = camera.position.distanceTo(pos)
+      const minK = 24 * dist * tanF / p.shape.len
+      const k = Math.max(1, minK)
+      // pitch from climb rate, bank from turn rate
+      const pitch = p.ground ? (p.phase === 'takeoff' && p.gs > 130 ? .1 : 0) : clamp(Math.atan2(p.vs * 0.00508, Math.max(p.gs, 60) * 0.514), -.12, .28)
+      const turn = ((p.dh - (m.lastH ?? p.dh) + 540) % 360) - 180
+      m.lastH = p.dh
+      m.bank = (m.bank || 0) + ((p.ground ? 0 : clamp(-turn / Math.max(dt, 1e-3) * .06, -.5, .5)) - (m.bank || 0)) * (1 - Math.exp(-dt * 2))
+      m.model.position.copy(pos); m.model.scale.setScalar(k)
+      m.model.rotation.set(pitch, -p.dh * Math.PI / 180, m.bank, 'YXZ')
+      // shadow on the ground, pushed away from the sun
+      const shOff = alt * shK, saz = (sun.az + 180) * Math.PI / 180
+      m.shadow.position.set(pos.x + Math.sin(saz) * shOff, .3, pos.z - Math.cos(saz) * shOff)
+      m.shadow.scale.set(k, .002, k); m.shadow.rotation.set(0, -p.dh * Math.PI / 180, 0)
+      m.shadow.visible = sun.elev > 2 && alt < 1400
+      // selection ring
+      m.ring.visible = p === selected
+      if (m.ring.visible) { m.ring.position.set(pos.x, alt + .5, pos.z); m.ring.scale.setScalar(g.L * k * .8) }
+      // lights
+      const L = m.lights.userData
+      if (L && L.red) {
+        const moving = p.gs > 3 || !p.ground, lit = night > .25
+        const spx = clamp(dist * tanF * 9, 2, 400) / k
+        for (const s of [L.red, L.green, L.white]) { s.visible = moving || lit; s.scale.setScalar(spx) }
+        L.beacon.visible = moving && (t / 1000 + p.hex.charCodeAt(5) / 20) % 1.1 < .12; L.beacon.scale.setScalar(spx * 1.8)
+        const ph = (t / 1000 + p.hex.charCodeAt(4) / 30) % 1.2, strobe = (!p.ground || p.phase === 'takeoff' || p.phase === 'rollout') && (ph < .05 || (ph > .12 && ph < .17))
+        L.s1.visible = L.s2.visible = strobe; L.s1.scale.setScalar(spx * 2.6); L.s2.scale.setScalar(spx * 2.6)
+        L.land.visible = lit && moving && (alt < 900 || p.ground); L.land.scale.setScalar(spx * 1.5)
+        for (const s of [L.red, L.green, L.white, L.land]) s.material.opacity = clamp(.35 + night, 0, 1)
+      }
+    }
+    for (const [hex, m] of meshes) if (!seen.has(hex)) { scene.remove(m.root); meshes.delete(hex) }
+
+    // trail for the selected plane
+    if (selected && selected.hist.length > 1) {
+      const arr = []
+      for (const q of selected.hist) arr.push(q[0], Math.max(0, q[2] * .3048) * ALT_K, -q[1])
+      arr.push(selected.dx, Math.max(0, selected.dalt * .3048) * ALT_K, -selected.dy)
+      trail.geometry.dispose(); trail.geometry = new THREE.BufferGeometry(); trail.geometry.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3))
+      trail.computeLineDistances(); trail.material.dashSize = 25 * lk; trail.material.gapSize = 18 * lk; trail.visible = true
+    } else trail.visible = false
+
+    // trains
+    let bi = 0, ai = 0
+    for (const c of state.trainCars) {
+      const im = c.line === 'blue' ? blueCars : atsCars, idx = c.line === 'blue' ? bi++ : ai++
+      if (idx >= im.count) continue
+      tmpE.set(0, -c.b * Math.PI / 180, 0); tmpQ.setFromEuler(tmpE)
+      tmpP.set(c.x, c.line === 'ats' ? 7 : (c.tunnel ? -20 : 0), -c.y)
+      tmpM.compose(tmpP, tmpQ, one); im.setMatrixAt(idx, tmpM)
+    }
+    blueCars.count = Math.min(bi, 120); atsCars.count = Math.min(ai, 40)
+    blueCars.instanceMatrix.needsUpdate = true; atsCars.instanceMatrix.needsUpdate = true
+    let ci = 0
+    for (const c of state.cars) {
+      if (ci >= 1500) break
+      tmpE.set(0, -c.b * Math.PI / 180, 0); tmpQ.setFromEuler(tmpE); tmpP.set(c.x + Math.cos(c.b * Math.PI / 180) * 2, 0, -(c.y - Math.sin(c.b * Math.PI / 180) * 2))
+      tmpM.compose(tmpP, tmpQ, one); autos.setMatrixAt(ci, tmpM); autos.setColorAt(ci, tmpC.set(c.c)); ci++
+    }
+    autos.count = ci; autos.instanceMatrix.needsUpdate = true; if (autos.instanceColor) autos.instanceColor.needsUpdate = true
+
+    renderer.render(scene, camera)
+  }
+  function zoom(f) { const off = camera.position.clone().sub(controls.target); off.multiplyScalar(1 / f); off.clampLength(controls.minDistance, controls.maxDistance); rig.target = controls.target.clone(); rig.pos = controls.target.clone().add(off) }
+  return {
+    el, render, resize, project, unproject, metresPerPixel, home, zoom, controls,
+    altOf: p => Math.max(0, p.dalt * 0.3048) * ALT_K,
+    setVisible(v) { el.style.display = v ? 'block' : 'none'; controls.enabled = v },
+  }
+}

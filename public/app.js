@@ -5,7 +5,8 @@ import { AIRLINES, GENERIC, airlineOf, liveryOf, iataToIcao, spoken, flightNumbe
 // Setup
 // ---------------------------------------------------------------------------
 const $ = id => document.getElementById(id)
-const canvas = $('map'), ctx = canvas.getContext('2d')
+const canvas = $('map')
+let ctx = canvas.getContext('2d')
 const actors = document.createElement('canvas'), actx = actors.getContext('2d')
 const params = new URLSearchParams(location.search)
 const KX = 111320 * Math.cos(ORD.lat * Math.PI / 180), KY = 110574
@@ -43,6 +44,7 @@ const store = {
 }
 
 let W = 0, H = 0, DPR = 1
+let mode3d = true, v3 = null, zs = 0.1   // 3D view state
 const cam = { x: CENTER[0], y: CENTER[1], s: 0.1 }
 const goal = { x: CENTER[0], y: CENTER[1], s: 0.1 }
 let fitScale = 0.1
@@ -54,6 +56,7 @@ function resize() {
   fitScale = Math.min(W, H) * 0.5 / (R * 1.02)
   if (W < 640) fitScale = Math.min(W, H * 0.62) * 0.5 / (R * 0.9)
   if (!started || Math.abs(cam.s - prevFit) < 1e-6) { cam.s = goal.s = fitScale }
+  if (v3) v3.resize(W, H)
 }
 let started = false
 addEventListener('resize', resize)
@@ -272,7 +275,7 @@ function drawClouds(t) {
 // ---------------------------------------------------------------------------
 // Map drawing
 // ---------------------------------------------------------------------------
-function drawMap(t, night) {
+function drawMap(t, night, flat) {
   const pal = wxState.groundSnow ? SNOW : PALETTE[season]
   const s = cam.s
   worldTransform()
@@ -305,7 +308,8 @@ function drawMap(t, night) {
   }
   if (s > 0.09) drawRunwayMarkings(s)
   worldTransform()
-  // shadows then buildings
+  // shadows then buildings (the 3D view raises its own)
+  if (flat) { ctx.restore(); return }
   const sh = shadowVec(14)
   if (sh) {
     ctx.save(); ctx.translate(sh[0], sh[1]); ctx.fillStyle = `rgb(40 50 60 / ${0.22 * (1 - night)})`
@@ -345,6 +349,26 @@ function shadowVec(h) {
   const a = (sp.az + 180) * Math.PI / 180
   return [Math.sin(a) * len, Math.cos(a) * len]
 }
+
+// Paints the flat airfield (no buildings) into a canvas for the 3D view's ground texture.
+function paintGround(c, cx, cy, E, detail) {
+  const save = { ctx, W, H, DPR, x: cam.x, y: cam.y, s: cam.s }
+  ctx = c.getContext('2d'); W = H = c.width; DPR = 1; cam.x = cx; cam.y = cy; cam.s = c.width / (2 * E)
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
+  ctx.fillStyle = (wxState.groundSnow ? SNOW : PALETTE[season]).land; ctx.fillRect(0, 0, W, H)
+  drawMap(now(), 0, true)
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
+  if (!detail) {
+    const g = ctx.createRadialGradient(W / 2, H / 2, W / 2 * (R * 1.15 / E), W / 2, H / 2, W / 2)
+    g.addColorStop(0, 'rgba(227,232,236,0)'); g.addColorStop(1, 'rgba(227,232,236,1)')
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H)
+  }
+  ctx = save.ctx; W = save.W; H = save.H; DPR = save.DPR; cam.x = save.x; cam.y = save.y; cam.s = save.s
+}
+// 2D/3D-agnostic screen projection
+const P = (x, y, h = 0) => mode3d && v3 ? v3.project(x, y, h) : [sx(x), sy(y), true]
+const projPlane = p => P(p.dx, p.dy, mode3d && v3 ? v3.altOf(p) : 0)
+const ground = (px, py) => mode3d && v3 ? (v3.unproject(px, py) || [0, 0]) : [wx(px), wy(py)]
 
 // Night lights layer (additive)
 function drawLights(t, night, active) {
@@ -564,6 +588,35 @@ function drawTrains(ms, night) {
   }
   draw(SIM.blue, ctaLive || blueTrains(ms), 8, 14.6, '#d9dee3', '#00a1de', 'blue', 3.1)
   draw(SIM.ats, atsTrains(ms), 4, 12, '#f4f5f6', '#1b6fd1', 'ats', 2.8)
+}
+
+function trainCars(ms) {
+  const out = []; trainsNow = []
+  const go = (path, list, cars, carLen, line, w) => {
+    for (const tr of list) {
+      const head = pathAt(path, tr.s)
+      trainsNow.push({ ...tr, x: head[0], y: head[1], line })
+      for (let c = 0; c < cars; c++) {
+        const s = tr.s - tr.dir * (c * (carLen + 1) + carLen / 2)
+        const [x, y, b] = pathAt(path, s), off = tr.dir > 0 ? w * .9 : -w * .9, br = b * Math.PI / 180
+        out.push({ line, x: x + Math.cos(br) * off, y: y - Math.sin(br) * off, b, tunnel: line === 'blue' && s < 550 })
+      }
+    }
+  }
+  go(SIM.blue, ctaLive || blueTrains(ms), 8, 14.6, 'blue', 3.1)
+  go(SIM.ats, atsTrains(ms), 4, 12, 'ats', 2.8)
+  return out
+}
+function carList(ms) {
+  const out = [], h = +chicago(ms, { hour: 'numeric', hour12: false }) % 24
+  const busy = h >= 6 && h < 21 ? 1 : h >= 22 || h < 5 ? .3 : .6
+  for (let i = 0; i < cars.length; i++) {
+    if ((i % 10) / 10 >= busy) continue
+    const c = cars[i], [x, y, b] = pathAt(c.p, (c.s0 + c.v * ms / 1000) % c.L)
+    if ((x - CENTER[0]) ** 2 + (y - CENTER[1]) ** 2 > (R * 1.3) ** 2) continue
+    out.push({ x, y, b, c: c.c })
+  }
+  return out
 }
 
 // Road traffic: little cars on the expressways that ring the airport
@@ -1022,6 +1075,17 @@ function frame(tp) {
   const sky = params.get('sky'), night = sky === 'night' ? 1 : sky === 'dusk' ? .55 : sky === 'day' ? 0 : darkness(t)
   for (const p of planes.values()) advance(p, dt, t)
 
+  if (mode3d && v3) {
+    zs = 1 / v3.metresPerPixel(W / 2, H / 2)
+    v3.render(t, { night, sun: params.get('sky') === 'day' ? { elev: 32, az: 215 } : params.get('sky') === 'dusk' ? { elev: 2, az: 240 } : sun(t), planes: [...planes.values()], selected, following, tv: tv.on, goal, fog: wxState.fog,
+      wxCover: wxState.cover, active: activeEnds(), trainCars: trainCars(t), cars: carList(t) })
+    screenTransform(); ctx.clearRect(0, 0, W, H)
+    drawPrecip(dt, t, night)
+    drawLabels(t, night)
+    requestAnimationFrame(frame)
+    return
+  }
+  zs = cam.s
   screenTransform()
   ctx.fillStyle = '#e1e6ea'; ctx.fillRect(0, 0, W, H)
   drawCloudTops()
@@ -1064,7 +1128,7 @@ function frame(tp) {
   drawLabels(t, night)
   requestAnimationFrame(frame)
 }
-function onScreen(p, m = 80) { const X = sx(p.dx), Y = sy(p.dy); return X > -m && Y > -m && X < W + m && Y < H + m }
+function onScreen(p, m = 80) { const [X, Y, ok] = projPlane(p); return ok && X > -m && Y > -m && X < W + m && Y < H + m }
 function drawTrail(p) {
   if (p.hist.length < 2) return
   worldTransform()
@@ -1075,13 +1139,13 @@ function drawTrail(p) {
 function drawLabels(t, night) {
   screenTransform()
   const boxes = []
-  if (cam.s > 0.45) {
+  if (zs > 0.45) {
     ctx.font = '600 10.5px Figtree'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
     const done = new Set()
     for (const tm of terminals) {
       if (/Link|Stinger|Signature|Hall of Flags/.test(tm.name) || done.has(tm.name)) continue
       done.add(tm.name)
-      const X = sx(tm.x), Y = sy(tm.y); if (X < 0 || Y < 0 || X > W || Y > H) continue
+      const [X, Y, ok] = P(tm.x, tm.y, mode3d ? 22 : 0); if (!ok || X < 0 || Y < 0 || X > W || Y > H) continue
       ctx.lineWidth = 3; ctx.strokeStyle = night > .5 ? 'rgba(10,14,24,.8)' : 'rgba(255,255,255,.85)'; ctx.strokeText(tm.name.toUpperCase(), X, Y)
       ctx.fillStyle = night > .5 ? '#c7d2dc' : '#56616b'; ctx.fillText(tm.name.toUpperCase(), X, Y)
       boxes.push([X - 40, Y - 7, 80, 14])
@@ -1094,11 +1158,11 @@ function drawLabels(t, night) {
   let n = 0
   for (const p of list) {
     if (n > 60) break
-    if (p.ground && p.gs < 3 && cam.s < .35 && p !== selected && p !== hoverPlane) continue
+    if (p.ground && p.gs < 3 && zs < .35 && p !== selected && p !== hoverPlane) continue
     const name = p.flight || p.reg || p.hex.toUpperCase()
     const sub = p === selected || p === hoverPlane ? (p.ground ? `${Math.round(p.gs)} kt` : `${ft(p.alt)} ft · ${Math.round(p.gs)} kt`) : ''
-    const k = planeScale(p), off = Math.max(p.shape.span * k * cam.s * .55, 9) + 4
-    const X = sx(p.dx) + off, Y = sy(p.dy) - off * .35
+    const off = mode3d ? 16 : Math.max(p.shape.span * planeScale(p) * cam.s * .55, 9) + 4
+    const [px0, py0] = projPlane(p), X = px0 + off, Y = py0 - off * .35
     ctx.font = '600 11px Figtree'
     const w = Math.max(ctx.measureText(name).width, sub ? (ctx.font = '500 10px Figtree', ctx.measureText(sub).width) : 0) + 10
     const h = sub ? 30 : 17
@@ -1192,6 +1256,7 @@ function select(p, fly) {
   selected = p; following = true
   $('p-follow').setAttribute('aria-pressed', 'true')
   if (fly) { goal.s = Math.max(goal.s, 0.7) }
+  if (mode3d) goal.s = p.ground ? 1.1 : 0.6
   if (p.flight && !routes.has(p.flight)) routeQueue.unshift(p.flight)
   show('plane'); renderPlane(true)
   loadPhoto(p)
@@ -1348,7 +1413,7 @@ function tvStep(t) {
 function setTV(on) {
   tv.on = on; tv.start = now(); tv.target = null; document.body.classList.toggle('tv', on)
   if (on) { following = false; selected = null; show('airport'); document.documentElement.requestFullscreen?.().catch(() => {}) }
-  else { goal.s = fitScale; goal.x = CENTER[0]; goal.y = CENTER[1]; if (document.fullscreenElement) document.exitFullscreen?.() }
+  else { goal.s = fitScale; goal.x = CENTER[0]; goal.y = CENTER[1]; if (v3 && mode3d) v3.home(); if (document.fullscreenElement) document.exitFullscreen?.() }
 }
 $('tv-open').onclick = () => setTV(true)
 $('tv-exit').onclick = () => setTV(false)
@@ -1366,6 +1431,7 @@ canvas.addEventListener('pointerdown', e => {
 canvas.addEventListener('pointermove', e => {
   if (!pointers.has(e.pointerId)) { hover(e.clientX, e.clientY); return }
   pointers.set(e.pointerId, [e.clientX, e.clientY])
+  if (mode3d && v3) { if (drag) moved = Math.max(moved, Math.hypot(e.clientX - drag.x, e.clientY - drag.y)); return }
   if (pinch && pointers.size === 2) { const [a, b] = [...pointers.values()]; zoomTo(pinch.s * Math.hypot(a[0] - b[0], a[1] - b[1]) / pinch.d, (a[0] + b[0]) / 2, (a[1] + b[1]) / 2, true); moved = 99; return }
   if (drag) {
     const dx = e.clientX - drag.x, dy = e.clientY - drag.y; moved = Math.max(moved, Math.hypot(dx, dy))
@@ -1380,8 +1446,8 @@ const up = e => {
   drag = null
 }
 canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up)
-canvas.addEventListener('wheel', e => { e.preventDefault(); zoomTo(goal.s * Math.exp(-e.deltaY * (e.ctrlKey ? .01 : .0018)), e.clientX, e.clientY) }, { passive: false })
-canvas.addEventListener('dblclick', e => zoomTo(goal.s * 2, e.clientX, e.clientY))
+canvas.addEventListener('wheel', e => { if (mode3d && v3) return; e.preventDefault(); zoomTo(goal.s * Math.exp(-e.deltaY * (e.ctrlKey ? .01 : .0018)), e.clientX, e.clientY) }, { passive: false })
+canvas.addEventListener('dblclick', e => { if (mode3d && v3) v3.zoom(1.8); else zoomTo(goal.s * 2, e.clientX, e.clientY) })
 function zoomTo(s, px, py, instant) {
   s = clamp(s, fitScale * .55, 8)
   if (!following || !selected) { const X = wx(px), Y = wy(py); goal.x = X - (px - W / 2) / s; goal.y = Y + (py - H / 2) / s }
@@ -1392,12 +1458,12 @@ function clampCam() {
   const d = Math.hypot(goal.x - CENTER[0], goal.y - CENTER[1]), m = R * 1.6
   if (d > m) { goal.x = CENTER[0] + (goal.x - CENTER[0]) * m / d; goal.y = CENTER[1] + (goal.y - CENTER[1]) * m / d }
 }
-$('zoom-in').onclick = () => zoomTo(goal.s * 1.6, W / 2, H / 2)
-$('zoom-out').onclick = () => zoomTo(goal.s / 1.6, W / 2, H / 2)
-$('recenter').onclick = () => { following = false; goal.x = CENTER[0]; goal.y = CENTER[1]; goal.s = fitScale }
+$('zoom-in').onclick = () => mode3d && v3 ? v3.zoom(1.6) : zoomTo(goal.s * 1.6, W / 2, H / 2)
+$('zoom-out').onclick = () => mode3d && v3 ? v3.zoom(1 / 1.6) : zoomTo(goal.s / 1.6, W / 2, H / 2)
+$('recenter').onclick = () => { following = false; goal.x = CENTER[0]; goal.y = CENTER[1]; goal.s = fitScale; if (mode3d && v3) v3.home() }
 function pick(px, py) {
   let best = null, bd = 24
-  for (const p of planes.values()) { const d = Math.hypot(sx(p.dx) - px, sy(p.dy) - py) - Math.min(planeScale(p) * p.shape.len * cam.s * .4, 30); if (d < bd) { bd = d; best = p } }
+  for (const p of planes.values()) { const [X, Y, ok] = projPlane(p); if (!ok) continue; const d = Math.hypot(X - px, Y - py) - (mode3d ? 8 : Math.min(planeScale(p) * p.shape.len * cam.s * .4, 30)); if (d < bd) { bd = d; best = p } }
   return best
 }
 function hover(px, py) {
@@ -1407,15 +1473,15 @@ function hover(px, py) {
 function click(px, py) {
   const p = pick(px, py)
   if (p) { select(p); return }
-  const X = wx(px), Y = wy(py), near = (q, r) => Math.hypot(q[0] - X, q[1] - Y) < r / Math.min(cam.s, 1)
+  const [X, Y] = ground(px, py), near = (q, r) => Math.hypot(q[0] - X, q[1] - Y) < r / Math.min(zs, 1)
   for (const tr of trainsNow) if (near([tr.x, tr.y], 40)) {
     if (tr.line === 'blue') { toast(`🚇 Blue Line to ${tr.dest === "O'Hare" ? "O'Hare" : (tr.dest || 'Forest Park')} · next stop ${tr.next}${tr.live ? '' : ' (estimated)'}`); badge('blue') }
     else { toast(`🚝 Airport Transit System${tr.stop ? ' · stopped at ' + tr.stop : ''}. Free, every few minutes, all day.`); badge('ats') }
     return
   }
-  if (cam.s > .5 && NEON.some(q => near(q, 45))) { toast('🌈 "The Sky\'s the Limit": Michael Hayden\'s 744-foot neon sculpture lights the walkway between Concourses B and C.'); badge('neon'); return }
-  if (cam.s > 1.2 && near(DINO, 30)) { toast('🦕 You found the Brachiosaurus! A full-size cast from the Field Museum towers over Concourse B.'); badge('dino'); return }
-  if (cam.s > .3) for (const s of socks) if (near(s, 30)) { toast(`🎐 Wind ${wxState.windDir === 'VRB' ? 'variable' : wxState.windDir + '°'} at ${wxState.windKt} kt${wxState.gust ? ', gusting ' + wxState.gust : ''}`); badge('sock'); return }
+  if (zs > .5 && NEON.some(q => near(q, 45))) { toast('🌈 "The Sky\'s the Limit": Michael Hayden\'s 744-foot neon sculpture lights the walkway between Concourses B and C.'); badge('neon'); return }
+  if (zs > 1.2 && near(DINO, 30)) { toast('🦕 You found the Brachiosaurus! A full-size cast from the Field Museum towers over Concourse B.'); badge('dino'); return }
+  if (!mode3d && zs > .3) for (const s of socks) if (near(s, 30)) { toast(`🎐 Wind ${wxState.windDir === 'VRB' ? 'variable' : wxState.windDir + '°'} at ${wxState.windKt} kt${wxState.gust ? ', gusting ' + wxState.gust : ''}`); badge('sock'); return }
   if (selected) deselect()
 }
 const KONAMI = ['ArrowUp', 'ArrowUp', 'ArrowDown', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ArrowLeft', 'ArrowRight', 'b', 'a']
@@ -1453,6 +1519,8 @@ setInterval(tick, 5000)
   const [m, s] = await Promise.all([fetch('ord-map.json').then(r => r.json()), fetch('ord-sim.json').then(r => r.json())])
   MAP = m; SIM = s
   buildPaths(); placeSocks(); buildCars(); buildClouds()
+  mode3d = params.get('view') !== '2d' && store.get('view', '3d') !== '2d'
+  await setupView()
   cam.s = goal.s = fitScale * .55
   goal.s = fitScale
   requestAnimationFrame(frame)
@@ -1467,5 +1535,25 @@ setInterval(tick, 5000)
   if (h) setTimeout(() => { const p = [...planes.values()].find(p => p.flight === h || p.reg === h || p.flight === iataToIcao(h)); if (p) select(p, true) }, 800)
   if (params.has('tv')) setTV(true)
 })()
+// ---------------------------------------------------------------------------
+// 3D view
+// ---------------------------------------------------------------------------
+async function setupView() {
+  if (mode3d && !v3) {
+    try {
+      const mod = await import('./view3d.js')
+      v3 = mod.create({ MAP, rwys, lights, CENTER, R, inputEl: canvas, paintGround, wx: () => wxState,
+        groundKey: () => (wxState.groundSnow ? 'snow' : season) + Math.round(wxState.cover * 4),
+        onUserMove() { following = false; $('p-follow').setAttribute('aria-pressed', 'false'); if (tv.on) setTV(false) } })
+      v3.resize(W, H); v3.home(true)
+    } catch (e) { console.warn('3D view unavailable, using 2D', e); mode3d = false }
+  }
+  if (v3) v3.setVisible(mode3d)
+  canvas.style.background = mode3d ? 'transparent' : ''
+  $('view-toggle').textContent = mode3d ? '2D' : '3D'
+  $('view-toggle').setAttribute('aria-label', mode3d ? 'Switch to flat map' : 'Switch to 3D')
+}
+$('view-toggle').onclick = async () => { mode3d = !mode3d; store.set('view', mode3d ? '3d' : '2d'); await setupView(); if (mode3d && v3) v3.home(true) }
+
 // handy for debugging from the console
 window.tinyord = { planes, select, show, towerLog, runwayEvents, cam, goal }
