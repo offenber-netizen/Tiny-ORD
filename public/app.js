@@ -118,8 +118,50 @@ function buildPaths() {
     return { x, y, name: n }
   })
   buildLights()
+  buildSnap()
 }
 let terminals = []
+
+// ---- Keeping ground traffic on the pavement ----
+// Every taxiway, taxilane, runway and gate-stand centreline goes into a 100 m grid so a plane on the ground
+// can be pinned to the line it is actually rolling along.
+const CELL = 100
+let snapGrid = new Map()
+function buildSnap() {
+  snapGrid = new Map()
+  const add = (a, b, kind) => {
+    const L = Math.hypot(b[0] - a[0], b[1] - a[1]); if (L < 1) return
+    const seg = { ax: a[0], ay: a[1], bx: b[0], by: b[1], L, ux: (b[0] - a[0]) / L, uy: (b[1] - a[1]) / L, kind,
+      brg: (Math.atan2(b[0] - a[0], b[1] - a[1]) * 180 / Math.PI + 360) % 360 }
+    const x0 = Math.floor(Math.min(a[0], b[0]) / CELL), x1 = Math.floor(Math.max(a[0], b[0]) / CELL)
+    const y0 = Math.floor(Math.min(a[1], b[1]) / CELL), y1 = Math.floor(Math.max(a[1], b[1]) / CELL)
+    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) { const k = x + ',' + y; (snapGrid.get(k) || snapGrid.set(k, []).get(k)).push(seg) }
+  }
+  for (const f of MAP.taxiway) for (let i = 1; i < f.p.length; i++) add(f.p[i - 1], f.p[i], 'taxi')
+  for (const f of MAP.stand) for (let i = 1; i < f.p.length; i++) add(f.p[i - 1], f.p[i], 'stand')
+  for (const r of rwys) add(r.a, r.b, 'rwy')
+}
+// Best centreline near (x, y): close, and (when moving) running the same way as the plane's track.
+function snapPoint(x, y, track, moving, prev) {
+  const cx = Math.floor(x / CELL), cy = Math.floor(y / CELL)
+  let best = null, bestScore = Infinity
+  for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+    const list = snapGrid.get((cx + i) + ',' + (cy + j)); if (!list) continue
+    for (const s of list) {
+      if (!moving && s.kind === 'rwy') continue
+      const t = clamp((x - s.ax) * s.ux + (y - s.ay) * s.uy, 0, s.L)
+      const qx = s.ax + s.ux * t, qy = s.ay + s.uy * t, d = Math.hypot(x - qx, y - qy)
+      const max = s.kind === 'rwy' ? 55 : s.kind === 'stand' ? 30 : 45
+      if (d > max) continue
+      let score = d
+      if (moving && track != null) { const off = Math.abs(angDiff(track, s.brg)); score += Math.min(off, 180 - off) * .6 }
+      if (!moving && s.kind === 'stand') score -= 10          // parked jets belong on their stand line
+      if (s === prev) score -= 8                              // don't flicker between parallel lines
+      if (score < bestScore) { bestScore = score; best = { x: qx, y: qy, seg: s } }
+    }
+  }
+  return best
+}
 
 function along(points, step, fn) {
   for (let i = 0; i < points.length - 1; i++) {
@@ -767,16 +809,39 @@ function routeOf(p) {
 
 // smooth motion between reports: dead-reckon from the last fix, ease the drawn position towards it
 function advance(p, dt, tnow) {
-  const age = clamp((tnow - p.t) / 1000, 0, 12)
+  // on the ground, guess forward only briefly: a taxiing jet turns corners the straight-line guess can't know about
+  const age = clamp((tnow - p.t) / 1000, 0, p.ground ? 4 : 12)
   let px = p.x, py = p.y
-  if (p.gs > 1.5) { const a = p.track * Math.PI / 180, v = p.gs * KT; px += Math.sin(a) * v * age; py += Math.cos(a) * v * age }
+  const moving = p.gs > 1.5
+  if (moving) { const a = p.track * Math.PI / 180, v = p.gs * KT; px += Math.sin(a) * v * age; py += Math.cos(a) * v * age }
   let palt = p.alt + (p.ground ? 0 : p.vs * FT / 60 * age / FT)
   if (p.ground) palt = 0
-  const k = 1 - Math.exp(-dt * 2.5)
-  if (Math.hypot(px - p.dx, py - p.dy) > 3000) { p.dx = px; p.dy = py }
-  p.dx += (px - p.dx) * k; p.dy += (py - p.dy) * k
+  // on final, ease onto the extended runway centreline
+  if (!p.ground && p.phase === 'final' && p.rwy) {
+    const r = rwys.find(r => r.ids.includes(p.rwy))
+    if (r) {
+      const dx = px - r.a[0], dy = py - r.a[1], al = dx * r.ux + dy * r.uy, cr = -dx * r.uy + dy * r.ux
+      const w = clamp(1 - (Math.abs(cr) - 60) / 400, 0, 1) * clamp(1 - p.alt / 6000, 0, 1)
+      px -= -r.uy * cr * w; py -= r.ux * cr * w
+    }
+  }
+  if (p.rx == null || Math.hypot(px - p.rx, py - p.ry) > 3000) { p.rx = px; p.ry = py; p.dx = px; p.dy = py }
+  const k = 1 - Math.exp(-dt * (p.ground ? 4 : 2.5))
+  p.rx += (px - p.rx) * k; p.ry += (py - p.ry) * k
   p.dalt += (palt - p.dalt) * k
-  if (p.track != null) p.dh = (p.dh + angDiff(p.track, p.dh) * (1 - Math.exp(-dt * 2)) + 360) % 360
+  let hdgGoal = p.track
+  let tx = p.rx, ty = p.ry
+  if (p.ground) {
+    const sp = snapPoint(p.rx, p.ry, p.track, p.gs > 3, p.seg)
+    if (sp) {
+      tx = sp.x; ty = sp.y; p.seg = sp.seg
+      if (p.gs > 3) { const b = sp.seg.brg; hdgGoal = Math.abs(angDiff(p.track, b)) <= 90 ? b : (b + 180) % 360 }
+    } else p.seg = null
+  } else p.seg = null
+  // glide the drawn position onto the line rather than jumping when the plane first lands or a fix arrives
+  const ks = 1 - Math.exp(-dt * 8)
+  p.dx += (tx - p.dx) * ks; p.dy += (ty - p.dy) * ks
+  if (hdgGoal != null) p.dh = (p.dh + angDiff(hdgGoal, p.dh) * (1 - Math.exp(-dt * (p.ground ? 3 : 2))) + 360) % 360
 }
 
 // ---------------------------------------------------------------------------
