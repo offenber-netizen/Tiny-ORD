@@ -130,7 +130,8 @@ http.createServer(async (req, res) => {
   if (!file.startsWith(PUBLIC)) { res.writeHead(403); return res.end() }
   fs.readFile(file, (err, buf) => {
     if (err) { res.writeHead(404); return res.end('not found') }
-    res.writeHead(200, { 'content-type': TYPES[path.extname(file)] || 'application/octet-stream' })
+    // always revalidate, so a new deploy reaches everyone on their next load
+    res.writeHead(200, { 'content-type': TYPES[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-cache' })
     res.end(buf)
   })
 }).listen(PORT, () => console.log(`Tiny ORD on http://localhost:${PORT}`))

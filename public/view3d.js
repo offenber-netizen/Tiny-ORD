@@ -3,6 +3,7 @@
 import * as THREE from 'three'
 import { MapControls } from 'three/addons/controls/MapControls.js'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
+import { liveryTextures } from './liveries3d.js'
 
 const V = (x, n, h = 0) => new THREE.Vector3(x, h, -n)
 const ALT_K = 0.42                     // altitude is squashed so departures don't vanish off the top of the view
@@ -37,7 +38,7 @@ export function create(api) {
   const groundCanvas = document.createElement('canvas'); groundCanvas.width = groundCanvas.height = texSize
   const groundTex = new THREE.CanvasTexture(groundCanvas)
   groundTex.colorSpace = THREE.SRGBColorSpace; groundTex.anisotropy = renderer.capabilities.getMaxAnisotropy()
-  const ground = new THREE.Mesh(new THREE.PlaneGeometry(2 * E, 2 * E).rotateX(-Math.PI / 2), new THREE.MeshLambertMaterial({ map: groundTex }))
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(2 * E, 2 * E, 48, 48).rotateX(-Math.PI / 2), new THREE.MeshLambertMaterial({ map: groundTex }))
   ground.position.copy(V(CENTER[0], CENTER[1]))
   scene.add(ground)
   let groundKey = ''
@@ -52,7 +53,7 @@ export function create(api) {
   const DET = 900, detCanvas = document.createElement('canvas'); detCanvas.width = detCanvas.height = Math.min(2048, texSize)
   const detTex = new THREE.CanvasTexture(detCanvas)
   detTex.colorSpace = THREE.SRGBColorSpace; detTex.anisotropy = renderer.capabilities.getMaxAnisotropy()
-  const detail = new THREE.Mesh(new THREE.PlaneGeometry(2 * DET, 2 * DET).rotateX(-Math.PI / 2), new THREE.MeshLambertMaterial({ map: detTex, transparent: true, depthWrite: false }))
+  const detail = new THREE.Mesh(new THREE.PlaneGeometry(2 * DET, 2 * DET, 16, 16).rotateX(-Math.PI / 2), new THREE.MeshLambertMaterial({ map: detTex, transparent: true, depthWrite: false }))
   detail.renderOrder = 1; detail.position.y = .05; detail.visible = false; scene.add(detail)
   let detAt = null, detKey = '', detBusy = 0
   function paintDetail(force) {
@@ -72,7 +73,7 @@ export function create(api) {
   }
 
   // the world beyond the island: a sea of cloud tops
-  const under = new THREE.Mesh(new THREE.CircleGeometry(90000, 64).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xe3e8ec }))
+  const under = new THREE.Mesh(new THREE.RingGeometry(E * .9, 90000, 64, 8).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xe3e8ec }))
   under.position.set(CENTER[0], -30, -CENTER[1]); scene.add(under)
 
   // ---------- buildings ----------
@@ -207,6 +208,8 @@ export function create(api) {
     if (!matCache.has(k)) matCache.set(k, new THREE.MeshLambertMaterial({ color: c, emissive: c, emissiveIntensity: emissive }))
     return matCache.get(k)
   }
+  const texMats = new Map()
+  const texMat = t => texMats.get(t) || texMats.set(t, new THREE.MeshLambertMaterial({ map: t, emissive: 0xffffff, emissiveMap: t, emissiveIntensity: .08 })).get(t)
   const geoCache = new Map()
   function planeGeos(sh) {
     if (geoCache.has(sh.cls)) return geoCache.get(sh.cls)
@@ -221,7 +224,8 @@ export function create(api) {
       geoCache.set(sh.cls, g); return g
     }
     const y0 = bw * .5 + .8                               // fuselage centre height when on wheels
-    body.push(new THREE.CylinderGeometry(bw / 2, bw / 2, L * 1.35, 14).rotateX(Math.PI / 2).translate(0, y0, -L * .05))
+    const fuse = new THREE.CylinderGeometry(bw / 2, bw / 2, L * 1.35, 28, 1, true).rotateX(Math.PI / 2).translate(0, y0, -L * .05)
+    const cockpit = new THREE.BoxGeometry(bw * .56, bw * .13, bw * .24).translate(0, y0 + bw * .27, -L * .72 - bw * .62)
     body.push(new THREE.SphereGeometry(bw / 2, 14, 10).scale(1, 1, 1.9).translate(0, y0, -L * .72))
     body.push(new THREE.ConeGeometry(bw / 2, L * .38, 14).rotateX(Math.PI / 2).translate(0, y0 + bw * .12, L * .81))
     // wings: same planform as the 2D drawing, as a thin slab
@@ -235,7 +239,13 @@ export function create(api) {
     // fin
     const finH = Math.max(bw * 1.6, L0 * .16), fs = new THREE.Shape()
     fs.moveTo(-L * .52, 0); fs.lineTo(-L * .97, 0); fs.lineTo(-L * 1.0, finH); fs.lineTo(-L * .85, finH); fs.closePath()
-    tail.push(new THREE.ExtrudeGeometry(fs, { depth: Math.max(.25, bw * .06), bevelEnabled: false }).rotateY(Math.PI / 2).translate(0, y0 + bw * .3, 0))
+    const finG = new THREE.ExtrudeGeometry(fs, { depth: Math.max(.25, bw * .06), bevelEnabled: false }).rotateY(Math.PI / 2).translate(0, y0 + bw * .3, 0).toNonIndexed()
+    { // planar UVs on the fin so the tail art lands on its sides
+      finG.computeBoundingBox(); const bb = finG.boundingBox, pos = finG.attributes.position, uv = []
+      for (let i = 0; i < pos.count; i++) uv.push((pos.getZ(i) - bb.min.z) / (bb.max.z - bb.min.z), (pos.getY(i) - bb.min.y) / (bb.max.y - bb.min.y))
+      finG.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
+    }
+    tail.push(finG)
     // tailplane (on top of the fin for T-tails)
     const ht = S * .35, hs = new THREE.Shape(), ty = L * .82
     hs.moveTo(-bw * .3, -(ty - chord * .32)); hs.lineTo(-ht, -(ty + sweep * ht * .35)); hs.lineTo(-ht, -(ty + sweep * ht * .35 + chord * .2))
@@ -249,7 +259,7 @@ export function create(api) {
     else if (mount === 'prop') for (const s of [-1, 1]) nac(s * S * .33, wingY, wr - chord * .2, er * .8, chord * 1.4)
     else if (mount === 'tail') for (const s of [-1, 1]) nac(s * (bw * .5 + er * 1.1), y0 + bw * .2, L * .5)
     else if (mount === 'nose') nac(0, y0, -L * .95, bw * .3, 1)
-    const g = { body: mergeGeometries(body.map(g => (g.index ? (g.index ? g.toNonIndexed() : g) : g))), wing: mergeGeometries(wing.map(g => (g.index ? g.toNonIndexed() : g))), tail: mergeGeometries(tail.map(g => (g.index ? g.toNonIndexed() : g))), eng: engs.length ? mergeGeometries(engs.map(g => (g.index ? g.toNonIndexed() : g))) : null, L, S, bw, y0, wingY, sw, wr, chord, finH }
+    const g = { fuse, cockpit, fuseLen: L * 1.35, body: mergeGeometries(body.map(g => (g.index ? (g.index ? g.toNonIndexed() : g) : g))), wing: mergeGeometries(wing.map(g => (g.index ? g.toNonIndexed() : g))), tail: mergeGeometries(tail.map(g => (g.index ? g.toNonIndexed() : g))), eng: engs.length ? mergeGeometries(engs.map(g => (g.index ? g.toNonIndexed() : g))) : null, L, S, bw, y0, wingY, sw, wr, chord, finH }
     geoCache.set(sh.cls, g); return g
   }
   const shadowGeo = new THREE.CircleGeometry(1, 20).rotateX(-Math.PI / 2)
@@ -259,12 +269,16 @@ export function create(api) {
   const meshes = new Map()
   function planeMesh(p) {
     let m = meshes.get(p.hex)
-    const key = p.shape.cls + p.liv.body + p.liv.tail
+    const key = p.shape.cls + p.liv.body + p.liv.tail + (p.airline || '')
     if (m && m.userData.key === key) return m
     if (m) { scene.remove(m.userData.root) }
     const g = planeGeos(p.shape), liv = p.liv
     const model = new THREE.Group()
-    model.add(new THREE.Mesh(g.body, mat(liv.body, .08)), new THREE.Mesh(g.wing, mat(liv.wing, .05)), new THREE.Mesh(g.tail, mat(liv.tail, .08)))
+    if (g.fuse) {
+      const tx = liveryTextures(p.airline, liv, p.airline && api.airlineName(p.airline), g.fuseLen)
+      model.add(new THREE.Mesh(g.fuse, texMat(tx.fuse)), new THREE.Mesh(g.body, mat(tx.top, .08)), new THREE.Mesh(g.wing, mat(liv.wing, .05)),
+        new THREE.Mesh(g.tail, texMat(tx.fin)), new THREE.Mesh(g.cockpit, mat('#1b2633', .02)))
+    } else model.add(new THREE.Mesh(g.body, mat(liv.body, .08)), new THREE.Mesh(g.wing, mat(liv.wing, .05)), new THREE.Mesh(g.tail, mat(liv.tail, .08)))
     if (g.eng) model.add(new THREE.Mesh(g.eng, mat(liv.eng, .05)))
     if (g.rotor) model.children[1].material = new THREE.MeshLambertMaterial({ color: 0x333333, transparent: true, opacity: .35 })
     const lightsG = new THREE.Group()
@@ -279,7 +293,7 @@ export function create(api) {
     }
     model.add(lightsG)
     const shadow = new THREE.Group()
-    for (const geo of [g.body, g.wing, g.tail, g.eng]) if (geo) shadow.add(new THREE.Mesh(geo, shadowMat))
+    for (const geo of [g.fuse, g.body, g.wing, g.tail, g.eng]) if (geo) shadow.add(new THREE.Mesh(geo, shadowMat))
     const ring = new THREE.Mesh(new THREE.RingGeometry(.9, 1, 48).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x41b6e6, transparent: true, opacity: .9, depthWrite: false }))
     ring.visible = false
     const root = new THREE.Group(); root.add(model, shadow, ring); scene.add(root)
@@ -440,7 +454,8 @@ export function create(api) {
       const pos = V(p.dx, p.dy, alt)
       const dist = camera.position.distanceTo(pos)
       const minK = 24 * dist * tanF / p.shape.len
-      const k = p.scenery ? 1 : Math.max(1, minK)
+      // only planes in the air get blown up for visibility; on the ground they stay close to true size so the apron stays tidy
+      const k = p.scenery || (p.ground && p.gs < 3) ? 1 : p.ground ? Math.min(Math.max(1, minK), 1.5) : Math.max(1, minK)
       // pitch from climb rate, bank from turn rate
       const pitch = p.ground ? (p.phase === 'takeoff' && p.gs > 130 ? .1 : 0) : clamp(Math.atan2(p.vs * 0.00508, Math.max(p.gs, 60) * 0.514), -.12, .28)
       const turn = ((p.dh - (m.lastH ?? p.dh) + 540) % 360) - 180
@@ -504,7 +519,7 @@ export function create(api) {
   }
   function zoom(f) { const off = camera.position.clone().sub(controls.target); off.multiplyScalar(1 / f); off.clampLength(controls.minDistance, controls.maxDistance); rig.target = controls.target.clone(); rig.pos = controls.target.clone().add(off) }
   return {
-    el, render, resize, project, unproject, metresPerPixel, home, zoom, controls,
+    el, render, resize, project, unproject, metresPerPixel, home, zoom, controls, scene, camera,
     altOf: p => Math.max(0, p.dalt * 0.3048) * ALT_K,
     setVisible(v) { el.style.display = v ? 'block' : 'none'; controls.enabled = v },
   }

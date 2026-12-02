@@ -910,7 +910,7 @@ function advance(p, dt, tnow) {
 // Drawing aircraft
 // ---------------------------------------------------------------------------
 function planeScale(p) {
-  if (p.scenery) return 1
+  if (p.scenery || (p.ground && p.gs < 3)) return 1
   const minLen = 21 / cam.s
   const base = Math.max(1, minLen / p.shape.len)
   return base * (1 + clamp(p.dalt, 0, 12000) / 12000 * .45)
@@ -1594,7 +1594,7 @@ async function setupView() {
   if (mode3d && !v3) {
     try {
       const mod = await import('./view3d.js')
-      v3 = mod.create({ MAP, rwys, lights, CENTER, R, inputEl: canvas, paintGround, wx: () => wxState,
+      v3 = mod.create({ MAP, rwys, lights, CENTER, R, inputEl: canvas, paintGround, wx: () => wxState, airlineName: k => AIRLINES[k]?.name || '',
         groundKey: () => (wxState.groundSnow ? 'snow' : season) + Math.round(wxState.cover * 4),
         onUserMove() { following = false; $('p-follow').setAttribute('aria-pressed', 'false'); if (tv.on) setTV(false) } })
       v3.resize(W, H); v3.home(true)
