@@ -296,6 +296,56 @@ export function create(api) {
   for (const im of [blueCars, atsCars, autos]) { im.frustumCulled = false; scene.add(im) }
   const tmpM = new THREE.Matrix4(), tmpQ = new THREE.Quaternion(), tmpE = new THREE.Euler(), tmpP = new THREE.Vector3(), one = new THREE.Vector3(1, 1, 1), tmpC = new THREE.Color()
 
+  // ---------- jet bridges (instanced) ----------
+  const NB = 400
+  const bridgeParts = {
+    tunnel: new THREE.InstancedMesh(new THREE.BoxGeometry(3.2, 2.9, 1), new THREE.MeshLambertMaterial({ color: 0xd8dce0 }), NB),
+    glass: new THREE.InstancedMesh(new THREE.BoxGeometry(3.32, .9, 1), new THREE.MeshLambertMaterial({ color: 0x33495c, emissive: 0xffd9a0, emissiveIntensity: 0 }), NB),
+    roof: new THREE.InstancedMesh(new THREE.BoxGeometry(3.5, .25, 1), new THREE.MeshLambertMaterial({ color: 0x8d949c }), NB),
+    cab: new THREE.InstancedMesh(new THREE.BoxGeometry(4.4, 3.3, 3.6), new THREE.MeshLambertMaterial({ color: 0xbfc6cd }), NB),
+    hood: new THREE.InstancedMesh(new THREE.BoxGeometry(4.0, 3.0, .9), new THREE.MeshLambertMaterial({ color: 0x2d3238 }), NB),
+    leg: new THREE.InstancedMesh(new THREE.CylinderGeometry(.28, .28, 1, 6).translate(0, .5, 0), new THREE.MeshLambertMaterial({ color: 0x6e757d }), NB * 2),
+    wheels: new THREE.InstancedMesh(new THREE.BoxGeometry(3.4, .9, 1.4), new THREE.MeshLambertMaterial({ color: 0x3b4046 }), NB),
+    rotunda: new THREE.InstancedMesh(new THREE.CylinderGeometry(2.3, 2.3, 3.3, 14), new THREE.MeshLambertMaterial({ color: 0xc9ced4 }), NB),
+    column: new THREE.InstancedMesh(new THREE.CylinderGeometry(.7, .8, 1, 8).translate(0, .5, 0), new THREE.MeshLambertMaterial({ color: 0x9aa1a8 }), NB),
+  }
+  for (const im of Object.values(bridgeParts)) { im.frustumCulled = false; im.count = 0; scene.add(im) }
+  const bq = new THREE.Quaternion(), bs = new THREE.Vector3(), be = new THREE.Euler(), bp = new THREE.Vector3()
+  function place(im, i, x, y, z, yaw, pitch, sx, sy, sz) {
+    be.set(pitch, yaw, 0, 'YXZ'); bq.setFromEuler(be); bp.set(x, y, z); bs.set(sx, sy, sz)
+    tmpM.compose(bp, bq, bs); im.setMatrixAt(i, tmpM)
+  }
+  function drawBridges(list, night) {
+    const P = bridgeParts, AH = 4.6
+    let i = 0, li = 0
+    for (const b of list) {
+      if (i >= NB) break
+      const ax = b.ax, az = -b.ay, cx = b.cx, cz = -b.cy
+      const dx = cx - ax, dz = cz - az, horiz = Math.hypot(dx, dz)
+      if (horiz < 2) continue
+      const yaw = Math.atan2(dx, dz)
+      const y0 = AH + 1.45, y1 = b.h + 1.45, pitch = -Math.atan2(y1 - y0, horiz)
+      const len = Math.hypot(horiz, y1 - y0) - 2
+      const mx = ax + dx / 2, mz = az + dz / 2, my = (y0 + y1) / 2
+      place(P.tunnel, i, mx, my, mz, yaw, pitch, 1, 1, len)
+      place(P.glass, i, mx, my + .35, mz, yaw, pitch, 1, 1, len * .96)
+      place(P.roof, i, mx, my + 1.55, mz, yaw, pitch, 1, 1, len)
+      // the cab turns to meet the fuselage; the dark hood is the canopy that seals against the door
+      place(P.cab, i, cx - Math.sin(yaw) * 1.2, y1, cz - Math.cos(yaw) * 1.2, yaw, 0, 1, 1, 1)
+      place(P.hood, i, cx + Math.sin(yaw) * .7, y1, cz + Math.cos(yaw) * .7, yaw, 0, 1, b.docked ? 1 : .6, 1)
+      // drive column and wheel bogie a few metres back from the cab
+      const wx = cx - Math.sin(yaw) * 6, wz = cz - Math.cos(yaw) * 6, wy = y1 - (y1 - y0) * (6 / horiz) - 1.45
+      place(P.wheels, i, wx, .45, wz, yaw, 0, 1, 1, 1)
+      for (const s of [-1, 1]) place(P.leg, li++, wx + Math.cos(yaw) * 1.1 * s, .9, wz - Math.sin(yaw) * 1.1 * s, 0, 0, 1, Math.max(.5, wy - .9), 1)
+      // rotunda and its column at the terminal end
+      place(P.rotunda, i, ax, AH + 1.45, az, yaw, 0, 1, 1, 1)
+      place(P.column, i, ax, 0, az, 0, 0, 1, AH - .2, 1)
+      i++
+    }
+    for (const [k, im] of Object.entries(P)) { im.count = k === 'leg' ? li : i; im.instanceMatrix.needsUpdate = true }
+    P.glass.material.emissiveIntensity = .55 * night
+  }
+
   // ---------- trails ----------
   const trail = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineDashedMaterial({ color: 0x41b6e6, dashSize: 30, gapSize: 20, transparent: true, opacity: .85 }))
   scene.add(trail)
@@ -344,7 +394,7 @@ export function create(api) {
     sunL.intensity = 1.9 * clamp(sun.elev / 8, 0, 1) * (1 - state.wxCover * .35)
     hemi.intensity = .45 + 1.3 * day
     hemi.color.setRGB(.9 * day + .35 * night, .94 * day + .42 * night, day + .7 * night)
-    mats.terminal.emissiveIntensity = .22 * night
+    mats.terminal.emissiveIntensity = .07 * night
     cab.material.emissiveIntensity = .9 * night
     for (const m of cloudMats) m.color.setRGB(1 - night * .8, 1 - night * .78, 1 - night * .72)
     under.material.color.setRGB(.89 - night * .75, .91 - night * .74, .93 - night * .7)
@@ -390,7 +440,7 @@ export function create(api) {
       const pos = V(p.dx, p.dy, alt)
       const dist = camera.position.distanceTo(pos)
       const minK = 24 * dist * tanF / p.shape.len
-      const k = Math.max(1, minK)
+      const k = p.scenery ? 1 : Math.max(1, minK)
       // pitch from climb rate, bank from turn rate
       const pitch = p.ground ? (p.phase === 'takeoff' && p.gs > 130 ? .1 : 0) : clamp(Math.atan2(p.vs * 0.00508, Math.max(p.gs, 60) * 0.514), -.12, .28)
       const turn = ((p.dh - (m.lastH ?? p.dh) + 540) % 360) - 180
@@ -409,7 +459,7 @@ export function create(api) {
       // lights
       const L = m.lights.userData
       if (L && L.red) {
-        const moving = p.gs > 3 || !p.ground, lit = night > .25
+        const moving = p.gs > 3 || !p.ground, lit = night > .25 && !p.scenery
         const spx = clamp(dist * tanF * 9, 2, 400) / k
         for (const s of [L.red, L.green, L.white]) { s.visible = moving || lit; s.scale.setScalar(spx) }
         L.beacon.visible = moving && (t / 1000 + p.hex.charCodeAt(5) / 20) % 1.1 < .12; L.beacon.scale.setScalar(spx * 1.8)
@@ -449,6 +499,7 @@ export function create(api) {
     }
     autos.count = ci; autos.instanceMatrix.needsUpdate = true; if (autos.instanceColor) autos.instanceColor.needsUpdate = true
 
+    drawBridges(state.bridges || [], night)
     renderer.render(scene, camera)
   }
   function zoom(f) { const off = camera.position.clone().sub(controls.target); off.multiplyScalar(1 / f); off.clampLength(controls.minDistance, controls.maxDistance); rig.target = controls.target.clone(); rig.pos = controls.target.clone().add(off) }

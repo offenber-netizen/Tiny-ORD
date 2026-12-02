@@ -901,6 +901,7 @@ function advance(p, dt, tnow) {
 // Drawing aircraft
 // ---------------------------------------------------------------------------
 function planeScale(p) {
+  if (p.scenery) return 1
   const minLen = 21 / cam.s
   const base = Math.max(1, minLen / p.shape.len)
   return base * (1 + clamp(p.dalt, 0, 12000) / 12000 * .45)
@@ -924,6 +925,7 @@ function drawPlane(c, p, t, night) {
   drawAircraft(c, p.shape, p.liv, { rotor: t / 40, line: 1.6 / (cam.s * k * DPR) * DPR, lineColor: 'rgba(25,35,45,.55)' })
 }
 function drawPlaneLights(p, t, night) {
+  if (p.scenery) return
   const k = planeScale(p), S = p.shape.span / 2 * k, L = p.shape.len / 2 * k
   const moving = p.gs > 3 || !p.ground
   const a = p.dh * Math.PI / 180, fx = Math.sin(a), fy = Math.cos(a), rx = Math.cos(a), ry = -Math.sin(a)
@@ -1077,8 +1079,8 @@ function frame(tp) {
 
   if (mode3d && v3) {
     zs = 1 / v3.metresPerPixel(W / 2, H / 2)
-    v3.render(t, { night, sun: params.get('sky') === 'day' ? { elev: 32, az: 215 } : params.get('sky') === 'dusk' ? { elev: 2, az: 240 } : sun(t), planes: [...planes.values()], selected, following, tv: tv.on, goal, fog: wxState.fog,
-      wxCover: wxState.cover, active: activeEnds(), trainCars: trainCars(t), cars: carList(t) })
+    v3.render(t, { night, sun: params.get('sky') === 'day' ? { elev: 32, az: 215 } : params.get('sky') === 'dusk' ? { elev: 2, az: 240 } : sun(t), planes: [...planes.values(), ...gatePlanes(t)], selected, following, tv: tv.on, goal, fog: wxState.fog,
+      wxCover: wxState.cover, active: activeEnds(), trainCars: trainCars(t), cars: carList(t), bridges: bridges(t, gateOccupants(t)) })
     screenTransform(); ctx.clearRect(0, 0, W, H)
     drawPrecip(dt, t, night)
     drawLabels(t, night)
@@ -1095,9 +1097,10 @@ function frame(tp) {
   drawCars(t, night)
   drawTrains(t, night)
   drawPlows(t, night)
-  const list = [...planes.values()].sort((a, b) => a.dalt - b.dalt)
+  const list = [...gatePlanes(t), ...planes.values()].sort((a, b) => a.dalt - b.dalt)
   const low = list.filter(p => p.dalt < 2500), high = list.filter(p => p.dalt >= 2500)
   for (const p of low) if (onScreen(p)) drawRamp(p, t, night)
+  drawBridges2D(bridges(t, gateOccupants(t)))
   screenTransform()
   drawClouds(t)
   // dusk warmth then night
@@ -1463,7 +1466,7 @@ $('zoom-out').onclick = () => mode3d && v3 ? v3.zoom(1 / 1.6) : zoomTo(goal.s / 
 $('recenter').onclick = () => { following = false; goal.x = CENTER[0]; goal.y = CENTER[1]; goal.s = fitScale; if (mode3d && v3) v3.home() }
 function pick(px, py) {
   let best = null, bd = 24
-  for (const p of planes.values()) { const [X, Y, ok] = projPlane(p); if (!ok) continue; const d = Math.hypot(X - px, Y - py) - (mode3d ? 8 : Math.min(planeScale(p) * p.shape.len * cam.s * .4, 30)); if (d < bd) { bd = d; best = p } }
+  for (const p of [...planes.values(), ...gatePlanes(now())]) { const [X, Y, ok] = projPlane(p); if (!ok) continue; if (p.scenery && best && !best.scenery) continue; const d = Math.hypot(X - px, Y - py) - (mode3d ? 8 : Math.min(planeScale(p) * p.shape.len * cam.s * .4, 30)); if (d < bd) { bd = d; best = p } }
   return best
 }
 function hover(px, py) {
@@ -1472,6 +1475,11 @@ function hover(px, py) {
 }
 function click(px, py) {
   const p = pick(px, py)
+  if (p && p.scenery) {
+    const al = AIRLINES[p.airline]
+    toast(`${al.name} ${p.desc || p.type} at gate ${p.gate || ''}. Scenery: parked planes aren't broadcasting, so this one is illustrative.`)
+    return
+  }
   if (p) { select(p); return }
   const [X, Y] = ground(px, py), near = (q, r) => Math.hypot(q[0] - X, q[1] - Y) < r / Math.min(zs, 1)
   for (const tr of trainsNow) if (near([tr.x, tr.y], 40)) {
@@ -1518,7 +1526,7 @@ setInterval(tick, 5000)
 ;(async () => {
   const [m, s] = await Promise.all([fetch('ord-map.json').then(r => r.json()), fetch('ord-sim.json').then(r => r.json())])
   MAP = m; SIM = s
-  buildPaths(); placeSocks(); buildCars(); buildClouds()
+  buildPaths(); placeSocks(); buildCars(); buildClouds(); buildGates(); buildBridges()
   mode3d = params.get('view') !== '2d' && store.get('view', '3d') !== '2d'
   await setupView()
   cam.s = goal.s = fitScale * .55
@@ -1555,5 +1563,143 @@ async function setupView() {
 }
 $('view-toggle').onclick = async () => { mode3d = !mode3d; store.set('view', mode3d ? '3d' : '2d'); await setupView(); if (mode3d && v3) v3.home(true) }
 
+// ---------------------------------------------------------------------------
+// Planes at the gates. Parked jets switch their transponders off, so the live feed barely shows them;
+// these fill O'Hare's real gate stands with the airlines that use each concourse. They are scenery,
+// they come and go over the day, and any real tracked plane parked at a gate takes its place.
+// ---------------------------------------------------------------------------
+const GATE_MIX = {
+  B: [['UAL', 'B738', 5], ['UAL', 'A320', 3], ['UAL', 'B39M', 3], ['SKW', 'E75L', 2]],
+  C: [['UAL', 'B739', 4], ['UAL', 'A319', 3], ['UAL', 'B772', 1], ['UAL', 'B789', 1], ['SKW', 'CRJ7', 2]],
+  E: [['UAL', 'A320', 2], ['DAL', 'A321', 3], ['DAL', 'B739', 2], ['ACA', 'BCS3', 2], ['JZA', 'E75L', 1]],
+  F: [['UAL', 'B738', 2], ['SKW', 'E75L', 3], ['GJS', 'E75L', 2], ['RPA', 'E75L', 2]],
+  G: [['ENY', 'E75L', 4], ['PDT', 'E145', 2], ['JIA', 'CRJ9', 2], ['SKW', 'CRJ9', 2]],
+  H: [['AAL', 'A321', 4], ['AAL', 'B738', 4], ['AAL', 'A319', 2]],
+  K: [['AAL', 'B738', 4], ['AAL', 'B772', 1], ['AAL', 'B789', 1], ['AAL', 'A321', 3]],
+  L: [['AAL', 'B738', 2], ['ENY', 'E75L', 2], ['JBU', 'A320', 1], ['NKS', 'A20N', 1], ['ASA', 'B739', 1], ['FFT', 'A21N', 1]],
+  M: [['SWA', 'B38M', 4], ['SWA', 'B738', 4], ['DLH', 'B748', 1], ['DLH', 'A359', 1], ['BAW', 'B77W', 1], ['AFR', 'B77W', 1], ['KLM', 'B789', 1],
+      ['LOT', 'B788', 1], ['THY', 'A359', 1], ['UAE', 'B77W', 1], ['QTR', 'B77W', 1], ['ANA', 'B789', 1], ['JAL', 'B788', 1], ['KAL', 'B77W', 1],
+      ['AIC', 'B77L', 1], ['EIN', 'A333', 1], ['SWR', 'A333', 1], ['IBE', 'A332', 1], ['ICE', 'B38M', 1], ['AMX', 'B738', 1], ['VOI', 'A320', 1], ['CMP', 'B38M', 1], ['DAL', 'A321', 2]],
+  cargo: [['FDX', 'B77L', 2], ['FDX', 'MD11', 1], ['UPS', 'B763', 2], ['UPS', 'B748', 1], ['GTI', 'B744', 1], ['CLX', 'B748', 1], ['CKS', 'B744', 1]],
+}
+const WIDE = new Set(['quad', 'wide', 'mid'])
+let gates = []
+function buildGates() {
+  const tpts = MAP.terminal.flatMap(f => f.p)
+  const nearT = q => { let m = 1e9; for (const t of tpts) { const d = (t[0] - q[0]) ** 2 + (t[1] - q[1]) ** 2; if (d < m) m = d } return Math.sqrt(m) }
+  MAP.stand.forEach((f, i) => {
+    const p = f.p; if (p.length < 2) return
+    const L = p.reduce((s, q, k) => k ? s + Math.hypot(q[0] - p[k - 1][0], q[1] - p[k - 1][1]) : 0, 0)
+    if (L < 25) return
+    const d0 = nearT(p[0]), d1 = nearT(p.at(-1))
+    const nose = d0 < d1 ? p[0] : p.at(-1), tail = d0 < d1 ? p[1] : p.at(-2)
+    const ref = (f.r || '').toUpperCase(), letter = /^[BCEFGHKLM]/.test(ref) ? ref[0] : null
+    const atTerminal = Math.min(d0, d1) < 90 && letter
+    const group = atTerminal ? letter : Math.min(d0, d1) > 300 ? 'cargo' : null
+    if (!group) return
+    const hdg = (Math.atan2(nose[0] - tail[0], nose[1] - tail[1]) * 180 / Math.PI + 360) % 360
+    gates.push({ i, ref, group, nose, hdg, L })
+  })
+}
+// Jet bridges: one per terminal gate, anchored on the nearest terminal wall beside the nose.
+function doorOf(x, y, hdg, shape) {
+  const a = hdg * Math.PI / 180, fx = Math.sin(a), fy = Math.cos(a), lx = -Math.cos(a), ly = Math.sin(a)
+  const L = shape.len / 2, back = Math.max(shape.body * 1.9, 5)
+  return [x + fx * (L - back) + lx * (shape.body / 2 + .4), y + fy * (L - back) + ly * (shape.body / 2 + .4)]
+}
+function buildBridges() {
+  const edges = []
+  for (const f of MAP.terminal) for (let k = 1; k < f.p.length; k++) edges.push([f.p[k - 1], f.p[k]])
+  const typical = shapeOf('B738')
+  for (const g of gates) {
+    if (g.group === 'cargo') continue
+    const a = g.hdg * Math.PI / 180, L = typical.len / 2
+    const cx = g.nose[0] - Math.sin(a) * (L + 6), cy = g.nose[1] - Math.cos(a) * (L + 6)
+    const door = doorOf(cx, cy, g.hdg, typical)
+    let best = null, bd = 75
+    for (const [p, q] of edges) {
+      const dx = q[0] - p[0], dy = q[1] - p[1], l2 = dx * dx + dy * dy || 1
+      const t = clamp(((door[0] - p[0]) * dx + (door[1] - p[1]) * dy) / l2, 0, 1)
+      const x = p[0] + dx * t, y = p[1] + dy * t, d = Math.hypot(x - door[0], y - door[1])
+      if (d < bd) { bd = d; best = [x, y] }
+    }
+    if (!best || bd < 6) continue
+    // rest position: folded back alongside the nose, about half way out
+    g.bridge = { anchor: best, rest: [best[0] + (door[0] - best[0]) * .5, best[1] + (door[1] - best[1]) * .5], cab: null }
+  }
+}
+// current bridge positions, easing towards the parked plane's door (or back to rest)
+let bridgeList = [], bridgeAt = 0
+function bridges(t, occupants) {
+  const dt = Math.min(1, (t - (bridgeAt || t)) / 1000); bridgeAt = t
+  bridgeList = []
+  for (const g of gates) {
+    const b = g.bridge; if (!b) continue
+    const occ = occupants.get(g.i)
+    let target = b.rest, h = 3.2
+    if (occ) {
+      const d = doorOf(occ.dx, occ.dy, occ.dh, occ.shape)
+      if (Math.hypot(d[0] - b.anchor[0], d[1] - b.anchor[1]) < 80) { target = d; h = WIDE.has(occ.shape.cls) ? 5.2 : occ.shape.cls === 'erj' || occ.shape.cls === 'crj' ? 2.2 : 3.4 }
+    }
+    if (!b.cab) { b.cab = [...target]; b.h = h }
+    const k = 1 - Math.exp(-dt * 1.2)                       // bridges drive slowly
+    b.cab[0] += (target[0] - b.cab[0]) * k; b.cab[1] += (target[1] - b.cab[1]) * k; b.h += (h - b.h) * k
+    bridgeList.push({ ax: b.anchor[0], ay: b.anchor[1], cx: b.cab[0], cy: b.cab[1], h: b.h, docked: !!occ && target !== b.rest })
+  }
+  return bridgeList
+}
+function gateOccupants(t) {
+  const m = new Map()
+  for (const p of gatePlanes(t)) m.set(+p.hex.slice(4).split(':')[0], p)
+  for (const p of planes.values()) if (p.ground && p.gs < 2) for (const g of gates) {
+    if (!g.bridge) continue
+    const a = g.hdg * Math.PI / 180
+    if (Math.hypot(p.dx - (g.nose[0] - Math.sin(a) * 25), p.dy - (g.nose[1] - Math.cos(a) * 25)) < 40) m.set(g.i, p)
+  }
+  return m
+}
+function drawBridges2D(list) {
+  if (cam.s < 0.25) return
+  worldTransform()
+  ctx.lineCap = 'butt'
+  for (const b of list) {
+    ctx.strokeStyle = '#59606a'; ctx.lineWidth = 4.2
+    ctx.beginPath(); ctx.moveTo(b.ax, b.ay); ctx.lineTo(b.cx, b.cy); ctx.stroke()
+    ctx.strokeStyle = '#cfd4d9'; ctx.lineWidth = 3
+    ctx.beginPath(); ctx.moveTo(b.ax, b.ay); ctx.lineTo(b.cx, b.cy); ctx.stroke()
+    ctx.fillStyle = '#9aa1a9'; ctx.beginPath(); ctx.arc(b.ax, b.ay, 2.4, 0, 7); ctx.fill()
+    ctx.fillStyle = '#59606a'; ctx.fillRect(b.cx - 2.2, b.cy - 2.2, 4.4, 4.4)
+  }
+  screenTransform()
+}
+const hash = (a, b) => { let h = (a * 374761393 + b * 668265263) >>> 0; h = ((h ^ (h >>> 13)) * 1274126177) >>> 0; return (h ^ (h >>> 16)) / 4294967296 }
+let gateCache = { at: 0, list: [] }
+function gatePlanes(t) {
+  if (t - gateCache.at < 1000) return gateCache.list
+  const hr = +chicago(t, { hour: 'numeric', hour12: false }) % 24
+  const occ = hr >= 23 || hr < 6 ? .85 : hr >= 6 && hr < 9 ? .55 : .68
+  const live = [...planes.values()].filter(p => p.ground)
+  const prev = new Map(gateCache.list.map(g => [g.hex, g]))
+  const list = []
+  for (const g of gates) {
+    const slot = Math.floor((t / 60000 + g.i * 37) / (g.group === 'cargo' ? 240 : 55))   // each gate turns over on its own clock
+    if (hash(g.i, slot) > (g.group === 'cargo' ? .3 : occ)) continue
+    // pick an airline/type that fits the stand
+    const mix = GATE_MIX[g.group].filter(([, ty]) => (g.L > 62) || !WIDE.has(shapeOf(ty).cls))
+    const pool = mix.length ? mix : GATE_MIX[g.group]
+    let total = pool.reduce((s, m) => s + m[2], 0), pickN = hash(g.i + 999, slot) * total, choice = pool[0]
+    for (const m of pool) { if ((pickN -= m[2]) < 0) { choice = m; break } }
+    const shape = shapeOf(choice[1]), L = shape.len / 2
+    const a = g.hdg * Math.PI / 180, x = g.nose[0] - Math.sin(a) * (L + 6), y = g.nose[1] - Math.cos(a) * (L + 6)
+    if (live.some(p => Math.hypot(p.x - x, p.y - y) < 45)) continue          // a real plane is here
+    const hex = 'gate' + g.i + ':' + slot
+    const old = prev.get(hex)
+    list.push(old || { hex, scenery: true, gate: g.ref, flight: '', airline: choice[0], type: choice[1], liv: AIRLINES[choice[0]], shape,
+      dx: x, dy: y, x, y, dh: g.hdg, track: g.hdg, dalt: 0, alt: 0, ground: true, gs: 0, vs: 0, phase: 'parked', hist: [], log: [] })
+  }
+  gateCache = { at: t, list }
+  return list
+}
+
 // handy for debugging from the console
-window.tinyord = { planes, select, show, towerLog, runwayEvents, cam, goal }
+window.tinyord = { planes, select, show, towerLog, runwayEvents, cam, goal, v3: () => v3 }
