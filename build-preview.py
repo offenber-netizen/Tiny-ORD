@@ -20,7 +20,7 @@ for fr in frames:
     for a in fr:
         for k in ('lat', 'lon'): a[k] = round(a[k], 5)
 json.dump({'frames': frames, 'weather': weather, 'routes': routes}, open('preview/dist/replay.json', 'w'), separators=(',', ':'))
-for f in ('app.js', 'sky.js', 'airlines.js', 'view3d.js', 'liveries3d.js', 'ord-map.json', 'ord-sim.json', 'favicon.svg'):
+for f in ('app.js', 'sky.js', 'airlines.js', 'view3d.js', 'liveries3d.js', 'aircraft3d.js', 'ord-map.json', 'ord-sim.json', 'favicon.svg'):
     shutil.copy('public/' + f, 'preview/dist/' + f)
 h = open('public/index.html').read()
 h = re.sub(r'<!doctype html>\s*<html[^>]*>\s*<head>\s*', '', h)

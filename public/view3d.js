@@ -4,6 +4,8 @@ import * as THREE from 'three'
 import { MapControls } from 'three/addons/controls/MapControls.js'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { liveryTextures } from './liveries3d.js'
+import { buildAircraft } from './aircraft3d.js'
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 
 const V = (x, n, h = 0) => new THREE.Vector3(x, h, -n)
 const ALT_K = 0.42                     // altitude is squashed so departures don't vanish off the top of the view
@@ -18,6 +20,7 @@ export function create(api) {
   const renderer = new THREE.WebGLRenderer({ canvas: el, antialias: true, powerPreference: 'high-performance' })
   renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2))
   renderer.outputColorSpace = THREE.SRGBColorSpace
+  renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap
   const scene = new THREE.Scene()
   const camera = new THREE.PerspectiveCamera(38, 1, 5, 120000)
   const controls = new MapControls(camera, api.inputEl)
@@ -31,6 +34,8 @@ export function create(api) {
   const sunL = new THREE.DirectionalLight(0xfff4e0, 1.6)
   scene.add(hemi, sunL, sunL.target)
   scene.fog = new THREE.Fog(0xdfe5ea, 8000, 30000)
+  scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), .04).texture
+  sunL.castShadow = true; sunL.shadow.mapSize.set(2048, 2048); sunL.shadow.bias = -.0004; sunL.shadow.normalBias = .4
 
   // ---------- ground ----------
   const E = R * 1.4                                     // half-size of the textured square
@@ -38,7 +43,8 @@ export function create(api) {
   const groundCanvas = document.createElement('canvas'); groundCanvas.width = groundCanvas.height = texSize
   const groundTex = new THREE.CanvasTexture(groundCanvas)
   groundTex.colorSpace = THREE.SRGBColorSpace; groundTex.anisotropy = renderer.capabilities.getMaxAnisotropy()
-  const ground = new THREE.Mesh(new THREE.PlaneGeometry(2 * E, 2 * E, 48, 48).rotateX(-Math.PI / 2), new THREE.MeshLambertMaterial({ map: groundTex }))
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(2 * E, 2 * E, 48, 48).rotateX(-Math.PI / 2), new THREE.MeshLambertMaterial({ map: groundTex, toneMapped: false, transparent: true }))
+  ground.receiveShadow = true
   ground.position.copy(V(CENTER[0], CENTER[1]))
   scene.add(ground)
   let groundKey = ''
@@ -73,7 +79,7 @@ export function create(api) {
   }
 
   // the world beyond the island: a sea of cloud tops
-  const under = new THREE.Mesh(new THREE.RingGeometry(E * .9, 90000, 64, 8).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xe3e8ec }))
+  const under = new THREE.Mesh(new THREE.CircleGeometry(90000, 64).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xe3e8ec }))
   under.position.set(CENTER[0], -30, -CENTER[1]); scene.add(under)
 
   // ---------- buildings ----------
@@ -107,7 +113,8 @@ export function create(api) {
     ['terminal', extrude(MAP.terminal, (f, i) => /Rotunda|Hall/.test(f.n || '') ? 20 : 15, R * 2)],
     ['hangar', extrude(MAP.hangar, () => 24, R * 2)],
   ]
-  for (const [k, g] of blds) if (g) scene.add(new THREE.Mesh(g, mats[k]))
+  for (const [k, g] of blds) if (g) { const m = new THREE.Mesh(g, mats[k]); m.castShadow = m.receiveShadow = true; scene.add(m) }
+  for (const m of Object.values(mats)) m.toneMapped = false
   // the control tower in the middle of the field
   const tower = new THREE.Group()
   const shaft = new THREE.Mesh(new THREE.CylinderGeometry(4, 6, 80, 12), new THREE.MeshLambertMaterial({ color: 0xe9e4dc }))
@@ -173,7 +180,7 @@ export function create(api) {
     const g = c.getContext('2d')
     let s = 11; const r = () => ((s = s * 16807 % 2147483647) / 2147483647)
     for (let i = 0; i < 14; i++) {
-      const x = 34 + r() * 60, y = 40 + r() * 50, rad = 18 + r() * 26
+      const x = 44 + r() * 40, y = 48 + r() * 32, rad = 16 + r() * 20   // stay well inside the 128px canvas: no square edges
       const gr = g.createRadialGradient(x, y, 0, x, y, rad)
       gr.addColorStop(0, 'rgba(255,255,255,.7)'); gr.addColorStop(.55, 'rgba(255,255,255,.32)'); gr.addColorStop(1, 'rgba(255,255,255,0)')
       g.fillStyle = gr; g.beginPath(); g.arc(x, y, rad, 0, 7); g.fill()
@@ -190,10 +197,10 @@ export function create(api) {
     clouds.clear()
     const inner = R * (1.12 - wx.cover * .1 - (wx.fog > .3 ? .08 : 0))
     let s = 7; const r = () => ((s = s * 16807 % 2147483647) / 2147483647)
-    for (let i = 0; i < 700; i++) {
+    for (let i = 0; i < 360; i++) {
       const a = r() * Math.PI * 2, t = Math.pow(r(), 1.3), d = inner * (0.97 + t * 1.5)
       const sp = new THREE.Sprite(cloudMats[(r() * 3) | 0])
-      const size = (700 + r() * 1300) * (0.7 + t * .8)
+      const size = (1100 + r() * 1700) * (0.7 + t * .8)
       sp.scale.set(size, size * .62, 1)
       sp.position.set(CENTER[0] + Math.cos(a) * d, 60 + r() * 380 + t * 260, -(CENTER[1] + Math.sin(a) * d))
       sp.userData.a = a; sp.userData.d = d
@@ -267,40 +274,82 @@ export function create(api) {
   const spriteMats = {}
   const lightSprite = c => { const m = spriteMats[c] ||= new THREE.SpriteMaterial({ map: glowTex, color: c, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }); const s = new THREE.Sprite(m); s.renderOrder = 3; return s }
   const meshes = new Map()
+  const stdCache = new Map()
+  const std = (key, make) => stdCache.get(key) || stdCache.set(key, make()).get(key)
+  const paint = (map, rough = .42) => std(map.uuid, () => new THREE.MeshStandardMaterial({ map, roughness: rough, metalness: 0, envMapIntensity: .25 }))
+  const solid = (c, rough = .45, metal = .25) => std(c + rough + metal, () => new THREE.MeshStandardMaterial({ color: c, roughness: rough, metalness: metal * .5, envMapIntensity: .6 }))
   function planeMesh(p) {
     let m = meshes.get(p.hex)
     const key = p.shape.cls + p.liv.body + p.liv.tail + (p.airline || '')
     if (m && m.userData.key === key) return m
     if (m) { scene.remove(m.userData.root) }
-    const g = planeGeos(p.shape), liv = p.liv
+    const g = buildAircraft(p.shape), liv = p.liv
+    const tx = liveryTextures(p.airline, liv, p.airline && api.airlineName(p.airline), g.fuseLen)
     const model = new THREE.Group()
-    if (g.fuse) {
-      const tx = liveryTextures(p.airline, liv, p.airline && api.airlineName(p.airline), g.fuseLen)
-      model.add(new THREE.Mesh(g.fuse, texMat(tx.fuse)), new THREE.Mesh(g.body, mat(tx.top, .08)), new THREE.Mesh(g.wing, mat(liv.wing, .05)),
-        new THREE.Mesh(g.tail, texMat(tx.fin)), new THREE.Mesh(g.cockpit, mat('#1b2633', .02)))
-    } else model.add(new THREE.Mesh(g.body, mat(liv.body, .08)), new THREE.Mesh(g.wing, mat(liv.wing, .05)), new THREE.Mesh(g.tail, mat(liv.tail, .08)))
-    if (g.eng) model.add(new THREE.Mesh(g.eng, mat(liv.eng, .05)))
-    if (g.rotor) model.children[1].material = new THREE.MeshLambertMaterial({ color: 0x333333, transparent: true, opacity: .35 })
+    const parts = [
+      new THREE.Mesh(g.fuse, paint(tx.fuse)),
+      new THREE.Mesh(g.wing, solid(liv.wing === '#9aa3ad' || liv.wing === '#9ba3ab' ? '#c3c9cf' : liv.wing, .5, .35)),
+      new THREE.Mesh(g.tail, paint(tx.fin, .35)),
+    ]
+    if (g.eng) parts.push(new THREE.Mesh(g.eng, solid(liv.eng, .35, .3)))
+    if (g.intake && !p.scenery) parts.push(new THREE.Mesh(g.intake, solid('#15191e', .6, .4)))
+    let gear = null
+    if (g.gear) { gear = new THREE.Mesh(g.gear, solid('#2b2f34', .7, .2)); parts.push(gear) }
+    for (const q of parts) { q.castShadow = true; q.receiveShadow = true; model.add(q) }
+    if (g.rotor) parts[1].material = new THREE.MeshStandardMaterial({ color: 0x333333, transparent: true, opacity: .35 })
     const lightsG = new THREE.Group()
-    if (!g.rotor) {
-      const tipZ = g.wr + g.sw, tipY = g.wingY + .3
+    if (g.tipL && !p.scenery) {   // parked gate planes are dark: no nav lights to draw
+      const [tx0, ty0, tz0] = g.tipL
       const red = lightSprite(0xff2a2a), green = lightSprite(0x2aff7a), white = lightSprite(0xffffff), beacon = lightSprite(0xff2020)
-      red.position.set(-g.S, tipY, tipZ); green.position.set(g.S, tipY, tipZ); white.position.set(0, g.y0 + g.bw * .1, g.L * 1.02); beacon.position.set(0, g.y0 + g.bw * .55, 0)
+      red.position.set(tx0, ty0 + .2, tz0); green.position.set(-tx0, ty0 + .2, tz0); white.position.set(0, g.y0 + g.bw * .3, g.L * 1.0); beacon.position.set(0, g.y0 + g.bw * .55, 0)
       const s1 = lightSprite(0xdcecff), s2 = lightSprite(0xdcecff); s1.position.copy(red.position); s2.position.copy(green.position)
       const land = lightSprite(0xfff8e8); land.position.set(0, g.y0 - g.bw * .3, -g.L * .9)
       lightsG.add(red, green, white, beacon, s1, s2, land)
       lightsG.userData = { red, green, white, beacon, s1, s2, land }
     }
     model.add(lightsG)
+    // flat silhouette shadow for planes outside the shadow-mapped area (far away or high up)
     const shadow = new THREE.Group()
-    for (const geo of [g.fuse, g.body, g.wing, g.tail, g.eng]) if (geo) shadow.add(new THREE.Mesh(geo, shadowMat))
+    if (!p.scenery) for (const geo of [g.fuse, g.wing, g.tail, g.eng]) if (geo) shadow.add(new THREE.Mesh(geo, shadowMat))
     const ring = new THREE.Mesh(new THREE.RingGeometry(.9, 1, 48).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x41b6e6, transparent: true, opacity: .9, depthWrite: false }))
     ring.visible = false
     const root = new THREE.Group(); root.add(model, shadow, ring); scene.add(root)
-    m = { root, model, shadow, ring, lights: lightsG, g, userData: { key } }
+    m = { root, model, shadow, ring, gear, lights: lightsG, g, userData: { key } }
     m.userData.root = root
     meshes.set(p.hex, m)
     return m
+  }
+
+  // ---------- parked gate planes: one instanced batch per aircraft type + airline ----------
+  const gateBatches = new Map()
+  const selRing = new THREE.Mesh(new THREE.RingGeometry(.9, 1, 48).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x41b6e6, transparent: true, opacity: .9, depthWrite: false }))
+  selRing.visible = false; scene.add(selRing)
+  function gateBatch(p) {
+    const key = p.shape.cls + '|' + (p.airline || '') + p.liv.body + p.liv.tail
+    let b = gateBatches.get(key)
+    if (b) return b
+    const g = buildAircraft(p.shape), liv = p.liv
+    const tx = liveryTextures(p.airline, liv, p.airline && api.airlineName(p.airline), g.fuseLen)
+    const defs = [[g.fuse, paint(tx.fuse)], [g.wing, solid(liv.wing === '#9aa3ad' || liv.wing === '#9ba3ab' ? '#c3c9cf' : liv.wing, .5, .35)], [g.tail, paint(tx.fin, .35)],
+      [g.eng, solid(liv.eng, .35, .3)], [g.gear, solid('#2b2f34', .7, .2)]].filter(d => d[0])
+    const cap = 80
+    b = { cap, parts: defs.map(([geo, m]) => { const im = new THREE.InstancedMesh(geo, m, cap); im.castShadow = im.receiveShadow = true; im.count = 0; im.frustumCulled = false; scene.add(im); return im }) }
+    gateBatches.set(key, b)
+    return b
+  }
+  const gm = new THREE.Matrix4(), gq = new THREE.Quaternion(), gy = new THREE.Vector3(0, 1, 0), gp = new THREE.Vector3(), g1 = new THREE.Vector3(1, 1, 1)
+  function drawGatePlanes(list, selected) {
+    const used = new Map()
+    for (const p of list) {
+      const b = gateBatch(p), n = used.get(b) || 0
+      if (n >= b.cap) continue
+      gq.setFromAxisAngle(gy, -p.dh * Math.PI / 180); gp.set(p.dx, 0, -p.dy); gm.compose(gp, gq, g1)
+      for (const im of b.parts) im.setMatrixAt(n, gm)
+      used.set(b, n + 1)
+    }
+    for (const b of gateBatches.values()) { const n = used.get(b) || 0; for (const im of b.parts) { im.count = n; im.instanceMatrix.needsUpdate = true } }
+    selRing.visible = !!(selected && selected.scenery)
+    if (selRing.visible) { selRing.position.set(selected.dx, .5, -selected.dy); selRing.scale.setScalar(selected.shape.len * .8) }
   }
 
   // ---------- trains & road traffic (instanced boxes) ----------
@@ -405,8 +454,8 @@ export function create(api) {
     sunL.target.position.copy(controls.target)
     const warm = sun.elev > -4 && sun.elev < 10 ? 1 - Math.abs(sun.elev - 3) / 7 : 0
     sunL.color.setRGB(1, .95 - warm * .2, .88 - warm * .35)
-    sunL.intensity = 1.9 * clamp(sun.elev / 8, 0, 1) * (1 - state.wxCover * .35)
-    hemi.intensity = .45 + 1.3 * day
+    sunL.intensity = 2.6 * clamp(sun.elev / 8, 0, 1) * (1 - state.wxCover * .35)
+    hemi.intensity = .45 + (sun.elev > 2 ? .95 : 1.3) * day
     hemi.color.setRGB(.9 * day + .35 * night, .94 * day + .42 * night, day + .7 * night)
     mats.terminal.emissiveIntensity = .07 * night
     cab.material.emissiveIntensity = .9 * night
@@ -443,11 +492,20 @@ export function create(api) {
       if (controls.target.distanceTo(rig.target) < 2) rig.target = null
     }
     controls.update()
+    const shR = clamp(camD * .7, 120, 1600), shadowsOn = sun.elev > 2
+    sunL.castShadow = shadowsOn
+    if (shadowsOn) {
+      const sc = sunL.shadow.camera
+      sc.left = sc.bottom = -shR; sc.right = sc.top = shR; sc.near = 10; sc.far = 12000; sc.updateProjectionMatrix()
+      sunL.shadow.normalBias = clamp(shR / 400, .3, 3)
+    }
 
     // aircraft
     const seen = new Set(), tanF = 2 * Math.tan(camera.fov * Math.PI / 360) / H()
     const shK = sun.elev > 2 ? 1 / Math.tan(Math.max(sun.elev, 12) * Math.PI / 180) : 0
+    drawGatePlanes(planes.filter(p => p.scenery), selected)
     for (const p of planes) {
+      if (p.scenery) continue
       seen.add(p.hex)
       const m = planeMesh(p), g = m.g
       const alt = Math.max(0, p.dalt * 0.3048) * ALT_K
@@ -467,7 +525,8 @@ export function create(api) {
       const shOff = alt * shK, saz = (sun.az + 180) * Math.PI / 180
       m.shadow.position.set(pos.x + Math.sin(saz) * shOff, .3, pos.z - Math.cos(saz) * shOff)
       m.shadow.scale.set(k, .002, k); m.shadow.rotation.set(0, -p.dh * Math.PI / 180, 0)
-      m.shadow.visible = sun.elev > 2 && alt < 1400
+      m.shadow.visible = sun.elev > 2 && alt < 1400 && !(shadowsOn && Math.hypot(pos.x - controls.target.x, pos.z - controls.target.z) < shR * .8)
+      if (m.gear) m.gear.visible = p.ground || p.dalt < 1500
       // selection ring
       m.ring.visible = p === selected
       if (m.ring.visible) { m.ring.position.set(pos.x, alt + .5, pos.z); m.ring.scale.setScalar(g.L * k * .8) }

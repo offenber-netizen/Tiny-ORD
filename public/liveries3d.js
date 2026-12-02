@@ -4,7 +4,7 @@ import * as THREE from 'three'
 
 // h runs from -1 (belly) through 0 (side, window line) to 1 (crown)
 const STYLES = {
-  UAL: { top: '#ffffff', belly: '#1e3d8f', split: -.12, bands: [[-.12, -.06, '#c9a46a']], title: 'UNITED', tc: '#0b2a66', tail: 'globe' },
+  UAL: { top: '#ffffff', belly: '#1e3d8f', split: -.42, bands: [[-.42, -.37, '#c9a46a']], title: 'UNITED', tc: '#0b2a66', tail: 'globe' },
   AAL: { top: '#dde1e5', belly: '#cbd0d5', split: -.6, bands: [], title: 'American', tc: '#36495a', tail: 'flag', serif: true },
   ENY: { like: 'AAL', title: 'American Eagle' }, JIA: { like: 'AAL', title: 'American Eagle' }, PDT: { like: 'AAL', title: 'American Eagle' },
   SKW: { like: 'UAL', title: 'UNITED EXPRESS' }, RPA: { like: 'UAL', title: 'UNITED EXPRESS' }, ASH: { like: 'UAL', title: 'UNITED EXPRESS' },

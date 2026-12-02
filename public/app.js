@@ -359,9 +359,10 @@ function paintGround(c, cx, cy, E, detail) {
   drawMap(now(), 0, true)
   ctx.setTransform(1, 0, 0, 1, 0, 0)
   if (!detail) {
-    const g = ctx.createRadialGradient(W / 2, H / 2, W / 2 * (R * 1.15 / E), W / 2, H / 2, W / 2)
-    g.addColorStop(0, 'rgba(227,232,236,0)'); g.addColorStop(1, 'rgba(227,232,236,1)')
-    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H)
+    // fade the outer edge to transparent so the ground melts into the cloud deck beneath it
+    const g = ctx.createRadialGradient(W / 2, H / 2, W / 2 * (R * 1.12 / E), W / 2, H / 2, W / 2 * .98)
+    g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,1)')
+    ctx.globalCompositeOperation = 'destination-out'; ctx.fillStyle = g; ctx.fillRect(0, 0, W, H); ctx.globalCompositeOperation = 'source-over'
   }
   ctx = save.ctx; W = save.W; H = save.H; DPR = save.DPR; cam.x = save.x; cam.y = save.y; cam.s = save.s
 }
@@ -871,28 +872,28 @@ function routeOf(p) {
 
 // smooth motion between reports: dead-reckon from the last fix, ease the drawn position towards it
 function advance(p, dt, tnow) {
-  // on the ground, guess forward only briefly: a taxiing jet turns corners the straight-line guess can't know about
-  const age = clamp((tnow - p.t) / 1000, 0, p.ground ? 4 : 12)
-  let px = p.x, py = p.y
-  const moving = p.gs > 1.5
-  if (moving) { const a = p.track * Math.PI / 180, v = p.gs * KT; px += Math.sin(a) * v * age; py += Math.cos(a) * v * age }
-  let palt = p.alt + (p.ground ? 0 : p.vs * FT / 60 * age / FT)
-  if (p.ground) palt = 0
+  // Smooth motion: glide at the plane's reported velocity every frame (feed-forward), and bleed off the
+  // difference from the dead-reckoned position gradually, so new position fixes never cause a visible jump.
+  const age = clamp((tnow - p.t) / 1000, 0, p.ground ? 6 : 15)
+  const moving = p.gs > 1.5, a = (p.track ?? 0) * Math.PI / 180, v = moving ? p.gs * KT : 0
+  const vx = Math.sin(a) * v, vy = Math.cos(a) * v
+  let px = p.x + vx * age, py = p.y + vy * age
+  let palt = p.ground ? 0 : p.alt + p.vs / 60 * age
   // on final, ease onto the extended runway centreline
   if (!p.ground && p.phase === 'final' && p.rwy) {
     const r = rwys.find(r => r.ids.includes(p.rwy))
     if (r) {
-      const dx = px - r.a[0], dy = py - r.a[1], al = dx * r.ux + dy * r.uy, cr = -dx * r.uy + dy * r.ux
+      const dx = px - r.a[0], dy = py - r.a[1], cr = -dx * r.uy + dy * r.ux
       const w = clamp(1 - (Math.abs(cr) - 60) / 400, 0, 1) * clamp(1 - p.alt / 6000, 0, 1)
       px -= -r.uy * cr * w; py -= r.ux * cr * w
     }
   }
-  if (p.rx == null || Math.hypot(px - p.rx, py - p.ry) > 3000) { p.rx = px; p.ry = py; p.dx = px; p.dy = py }
-  const k = 1 - Math.exp(-dt * (p.ground ? 4 : 2.5))
-  p.rx += (px - p.rx) * k; p.ry += (py - p.ry) * k
-  p.dalt += (palt - p.dalt) * k
-  let hdgGoal = p.track
-  let tx = p.rx, ty = p.ry
+  if (p.rx == null || Math.hypot(px - p.rx, py - p.ry) > 2500) { p.rx = px; p.ry = py; p.dx = px; p.dy = py; p.dalt = palt }
+  const fix = 1 - Math.exp(-dt / 1.4)                 // ~1.4 s to absorb a correction
+  p.rx += vx * dt + (px - p.rx) * fix; p.ry += vy * dt + (py - p.ry) * fix
+  p.dalt += (p.ground ? 0 : p.vs / 60 * dt) + (palt - p.dalt) * fix
+  if (p.ground) p.dalt = Math.max(0, p.dalt * (1 - fix * 2))
+  let hdgGoal = p.track, tx = p.rx, ty = p.ry
   if (p.ground) {
     const sp = snapPoint(p.rx, p.ry, p.track, p.gs > 3, p.seg)
     if (sp) {
@@ -900,10 +901,11 @@ function advance(p, dt, tnow) {
       if (p.gs > 3) { const b = sp.seg.brg; hdgGoal = Math.abs(angDiff(p.track, b)) <= 90 ? b : (b + 180) % 360 }
     } else p.seg = null
   } else p.seg = null
-  // glide the drawn position onto the line rather than jumping when the plane first lands or a fix arrives
-  const ks = 1 - Math.exp(-dt * 8)
-  p.dx += (tx - p.dx) * ks; p.dy += (ty - p.dy) * ks
-  if (hdgGoal != null) p.dh = (p.dh + angDiff(hdgGoal, p.dh) * (1 - Math.exp(-dt * (p.ground ? 3 : 2))) + 360) % 360
+  // the drawn position follows the (possibly snapped) path with the same feed-forward, so it never lags
+  if (p.dx == null) { p.dx = tx; p.dy = ty }
+  const ks = 1 - Math.exp(-dt * (p.ground ? 3 : 6))
+  p.dx += vx * dt + (tx - (p.dx + vx * dt)) * ks; p.dy += vy * dt + (ty - (p.dy + vy * dt)) * ks
+  if (hdgGoal != null) p.dh = (p.dh + angDiff(hdgGoal, p.dh) * (1 - Math.exp(-dt * (p.ground ? 2.5 : 1.8))) + 360) % 360
 }
 
 // ---------------------------------------------------------------------------
