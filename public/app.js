@@ -1,5 +1,5 @@
 import { sun, darkness, nextSunEvents, ORD } from './sky.js'
-import { AIRLINES, GENERIC, airlineOf, liveryOf, iataToIcao, spoken, flightNumber, shapeOf, drawAircraft, RARE_TYPES } from './airlines.js'
+import { icaoOfIata, PARENTS, TYPE_NAMES, AIRLINES, GENERIC, airlineOf, liveryOf, iataToIcao, spoken, flightNumber, shapeOf, drawAircraft, RARE_TYPES } from './airlines.js'
 
 // ---------------------------------------------------------------------------
 // Setup
@@ -827,7 +827,11 @@ function ingest(data) {
     classify(p)
     if (['7700', '7600', '7500'].includes(a.squawk)) { if (!p.emerg) { p.emerg = true; toast(`⚠️ ${flightNumber(p.flight)} is squawking ${a.squawk}`); badge('squawk') } }
   }
-  for (const [hex, p] of planes) if (!seen.has(hex) && Date.now() - p.last > 45e3) { planes.delete(hex); if (selected === p) deselect() }
+  for (const [hex, p] of planes) if (!seen.has(hex) && Date.now() - p.last > 45e3) {
+    planes.delete(hex); retired.set(hex, p)
+    if (selected === p) { if (p.ground && p.gs < 6) pendingSelect = hex; else deselect() }
+  }
+  syncParked(data.parked || [])
   renderCounts(); renderFlow(); renderBoard()
 }
 
@@ -853,6 +857,11 @@ async function pumpRoutes() {
 }
 const ORD_PHASES = new Set(['final', 'rollout', 'taxi', 'parked', 'lineup', 'takeoff'])
 function routeOf(p) {
+  const sf = p && p.flight && schedRecord(p)
+  if (sf && Math.abs(flightTime(sf) - now()) < 6 * 3600e3) {
+    const ord = { iata_code: 'ORD', municipality: 'Chicago' }, other = { iata_code: sf.code, municipality: sf.city }
+    return sf.t === 'd' ? { from: ord, to: other } : { from: other, to: ord }
+  }
   const r = p && p.flight ? routes.get(p.flight) : null
   if (!r) return null
   const touches = r.from?.iata_code === 'ORD' || r.to?.iata_code === 'ORD'
@@ -1156,14 +1165,14 @@ function drawLabels(t, night) {
     ctx.textAlign = 'left'
   }
   const pr = p => (p === selected ? 0 : p === hoverPlane ? 1 : p.ground && p.gs < 3 ? 4 : p.ground ? 3 : 2)
-  const list = [...planes.values()].filter(p => onScreen(p, 0)).sort((a, b) => pr(a) - pr(b))
+  const list = [...new Set([...planes.values(), ...parkedReal.values(), ...(selected ? [selected] : []), ...(hoverPlane ? [hoverPlane] : [])])].filter(p => onScreen(p, 0)).sort((a, b) => pr(a) - pr(b))
   ctx.textBaseline = 'middle'
   let n = 0
   for (const p of list) {
     if (n > 60) break
     if (p.ground && p.gs < 3 && zs < .35 && p !== selected && p !== hoverPlane) continue
-    const name = p.flight || p.reg || p.hex.toUpperCase()
-    const sub = p === selected || p === hoverPlane ? (p.ground ? `${Math.round(p.gs)} kt` : `${ft(p.alt)} ft · ${Math.round(p.gs)} kt`) : ''
+    const name = p.sched ? fmtFlight(p.sched.arr || p.sched.dep) : p.scenery ? `Gate ${p.gate || ''}` : p.flight || p.reg || p.hex.toUpperCase()
+    const sub = p.sched ? `Gate ${p.gate}` : p.scenery ? (AIRLINES[p.airline]?.name || '') : p.parkedReal ? `Gate ${p.gate || '—'}` : p === selected || p === hoverPlane ? (p.ground ? `${Math.round(p.gs)} kt` : `${ft(p.alt)} ft · ${Math.round(p.gs)} kt`) : ''
     const off = mode3d ? 16 : Math.max(p.shape.span * planeScale(p) * cam.s * .55, 9) + 4
     const [px0, py0] = projPlane(p), X = px0 + off, Y = py0 - off * .35
     ctx.font = '600 11px Figtree'
@@ -1269,6 +1278,7 @@ $('p-follow').onclick = () => { following = !following; $('p-follow').setAttribu
 async function loadPhoto(p) {
   const el = $('plane-photo'); el.classList.remove('has'); el.style.backgroundImage = ''
   drawPlaneArt(p)
+  if (p.scenery) return
   try {
     const d = await api('/api/aircraft/' + p.hex)
     const a = d?.response?.aircraft
@@ -1294,7 +1304,44 @@ function drawPlaneArt(p) {
 function renderPlane(full) {
   const p = selected; if (!p || page !== 'plane') return
   const r = routeOf(p), al = p.airline ? AIRLINES[p.airline] : null
-  $('p-title').textContent = p.flight ? flightNumber(p.flight) + (p.flight !== flightNumber(p.flight) ? '' : '') : (p.reg || p.hex.toUpperCase())
+  const CONC = { B: 'Concourse B', C: 'Concourse C', E: 'Concourse E', F: 'Concourse F', G: 'Concourse G', H: 'Concourse H', K: 'Concourse K', L: 'Concourse L', M: 'Terminal 5', cargo: 'cargo ramp' }
+  $('p-gate').textContent = '—'
+  if (p.scenery && p.sched) {
+    const { arr, dep } = p.sched, f = arr || dep
+    $('p-title').textContent = fmtFlight(f)
+    $('p-route').hidden = false
+    const ord = ["ORD", 'Chicago']
+    const [fc, fcity] = f.t === 'd' ? ord : [f.code, f.city], [tc, tcity] = f.t === 'd' ? [f.code, f.city] : ord
+    $('p-from').textContent = fc; $('p-from-city').textContent = fcity; $('p-to').textContent = tc; $('p-to-city').textContent = tcity
+    $('p-phase').textContent = `At gate ${p.gate}, ${schedLine(f)}`
+    $('p-dot').style.background = f.t === 'd' ? '#f2a900' : '#8b949c'
+    $('p-airline').textContent = f.an || (al ? al.name : '—')
+    $('p-gate').textContent = `${p.gate}${f.term ? ' · Terminal ' + f.term : ''}`
+    $('p-type').textContent = `${TYPE_NAMES[p.type] || p.type} (typical)`
+    for (const id of ['p-reg', 'p-year', 'p-sq', 'p-vs']) $(id).textContent = '—'
+    $('p-alt').textContent = 'On the ground'; $('p-gs').textContent = 'Parked'; $('p-hdg').textContent = `${Math.round(p.dh)}°`
+    const rows = []
+    if (arr) rows.push(`<li><time>${fmtTime(flightTime(arr))}</time><span class="who">Arrived</span> ${esc(fmtFlight(arr))} from ${esc(arr.city)} (${esc(arr.code)})</li>`)
+    if (dep) rows.push(`<li><time>${fmtTime(flightTime(dep))}</time><span class="who">${arr ? 'Next' : 'Departs'}</span> ${esc(fmtFlight(dep))} to ${esc(dep.city)} (${esc(dep.code)}) · ${esc((dep.remarks || dep.status || '').toLowerCase())}</li>`)
+    const cs = (f.cs || []).slice(0, 6)
+    if (cs.length) rows.push(`<li class="note">Also sold as ${esc(cs.join(', '))}</li>`)
+    rows.push(`<li class="note">Gate and times from O'Hare's flight information (flychicago.com). O'Hare doesn't publish which aircraft is used, so the plane drawn is typical for the airline and gate.</li>`)
+    $('p-log').innerHTML = rows.join('')
+    return
+  }
+  if (p.scenery) {
+    $('p-title').textContent = `Gate ${p.gate || '—'}`
+    $('p-route').hidden = true
+    $('p-phase').textContent = p.concourse === 'cargo' ? `Parked on the cargo ramp` : `At gate ${p.gate}, ${CONC[p.concourse] || ''}`
+    $('p-dot').style.background = '#8b949c'
+    $('p-airline').textContent = al ? al.name : '—'
+    $('p-type').textContent = TYPE_NAMES[p.type] || p.type
+    for (const id of ['p-reg', 'p-year', 'p-sq', 'p-vs']) $(id).textContent = '—'
+    $('p-alt').textContent = 'On the ground'; $('p-gs').textContent = 'Parked'; $('p-hdg').textContent = `${Math.round(p.dh)}°`
+    $('p-log').innerHTML = `<li class="note">Not tracked live. Planes switch their transponders off at the gate, so this ${esc(al ? al.name : '')} ${esc(TYPE_NAMES[p.type] || p.type)} is a typical sight here rather than a specific flight. Flights that taxi in while you watch keep their real details at the gate.</li>`
+    return
+  }
+  $('p-title').textContent = p.flight ? flightNumber(p.flight) : (p.reg || p.hex.toUpperCase())
   $('p-route').hidden = !r
   if (r) {
     $('p-from').textContent = r.from?.iata_code || '—'; $('p-from-city').textContent = r.from?.municipality || r.from?.name || ''
@@ -1303,14 +1350,16 @@ function renderPlane(full) {
   $('p-phase').textContent = p.phaseText || '—'
   $('p-dot').style.background = p.ground ? (p.gs > 3 ? '#f2a900' : '#8b949c') : p.phase === 'final' ? '#41b6e6' : '#34c27a'
   $('p-airline').textContent = al ? al.name : r?.airline?.name || (p.op ? titleCase(p.op) : '—')
-  $('p-type').textContent = p.info ? `${p.info.manufacturer} ${p.info.type}` : (p.desc ? titleCase(p.desc) : p.type || '—')
+  $('p-type').textContent = p.info ? `${p.info.manufacturer} ${p.info.type}` : (p.desc ? titleCase(p.desc) : TYPE_NAMES[p.type] || p.type || '—')
   $('p-reg').textContent = p.reg || '—'
   $('p-year').textContent = p.year ? `${p.year} (${new Date().getFullYear() - p.year} yrs)` : '—'
   $('p-alt').textContent = p.ground ? 'On the ground' : `${ft(p.alt)} ft`
-  $('p-gs').textContent = `${Math.round(p.gs)} kt · ${Math.round(p.gs * 1.15078)} mph`
+  $('p-gs').textContent = p.parkedReal ? 'Parked' : `${Math.round(p.gs)} kt · ${Math.round(p.gs * 1.15078)} mph`
   $('p-vs').textContent = p.ground ? '—' : `${p.vs > 0 ? '+' : ''}${ft(p.vs)} ft/min`
   $('p-hdg').textContent = `${Math.round(p.track ?? 0)}°`
   $('p-sq').textContent = p.squawk || '—'
+  const sf = schedRecord(p)
+  $('p-gate').textContent = sf ? `${sf.gate || '—'} · ${schedLine(sf)}` : (p.gate || '—')
   $('p-log').innerHTML = p.log.map(e => `<li class="${e.who === 'Tower' || e.who === 'Ground' ? 'atc' : ''}"><time>${fmtTime(e.t)}</time><span class="who">${esc(e.who)}</span> ${esc(e.text)}</li>`).join('')
 }
 const titleCase = s => s.toLowerCase().replace(/\b[a-z]/g, c => c.toUpperCase()).replace(/\bInc\b/, 'Inc.').replace(/\b(Na|Llc|Usa)\b/g, m => m.toUpperCase())
@@ -1466,7 +1515,7 @@ $('zoom-out').onclick = () => mode3d && v3 ? v3.zoom(1 / 1.6) : zoomTo(goal.s / 
 $('recenter').onclick = () => { following = false; goal.x = CENTER[0]; goal.y = CENTER[1]; goal.s = fitScale; if (mode3d && v3) v3.home() }
 function pick(px, py) {
   let best = null, bd = 24
-  for (const p of [...planes.values(), ...gatePlanes(now())]) { const [X, Y, ok] = projPlane(p); if (!ok) continue; if (p.scenery && best && !best.scenery) continue; const d = Math.hypot(X - px, Y - py) - (mode3d ? 8 : Math.min(planeScale(p) * p.shape.len * cam.s * .4, 30)); if (d < bd) { bd = d; best = p } }
+  for (const p of [...planes.values(), ...gatePlanes(now())]) { const [X, Y, ok] = projPlane(p); if (!ok) continue; if ((p.scenery || p.parkedReal) && best && !best.scenery && !best.parkedReal) continue; const d = Math.hypot(X - px, Y - py) - (mode3d ? 8 : Math.min(planeScale(p) * p.shape.len * cam.s * .4, 30)); if (d < bd) { bd = d; best = p } }
   return best
 }
 function hover(px, py) {
@@ -1475,11 +1524,6 @@ function hover(px, py) {
 }
 function click(px, py) {
   const p = pick(px, py)
-  if (p && p.scenery) {
-    const al = AIRLINES[p.airline]
-    toast(`${al.name} ${p.desc || p.type} at gate ${p.gate || ''}. Scenery: parked planes aren't broadcasting, so this one is illustrative.`)
-    return
-  }
   if (p) { select(p); return }
   const [X, Y] = ground(px, py), near = (q, r) => Math.hypot(q[0] - X, q[1] - Y) < r / Math.min(zs, 1)
   for (const tr of trainsNow) if (near([tr.x, tr.y], 40)) {
@@ -1533,7 +1577,7 @@ setInterval(tick, 5000)
   goal.s = fitScale
   requestAnimationFrame(frame)
   await Promise.race([Promise.all([poll(), pollWeather()]), new Promise(r => setTimeout(r, 4000))])
-  pumpRoutes()
+  pumpRoutes(); pollGates()
   pollCTA()
   started = true
   if (PREVIEW) document.querySelector('.intro').textContent = 'Preview: this replays a few minutes of real O\'Hare traffic on a loop. The full site runs live, with routes, photos and weather updating as you watch.'
@@ -1584,6 +1628,103 @@ const GATE_MIX = {
 }
 const WIDE = new Set(['quad', 'wide', 'mid'])
 let gates = []
+// ---- O'Hare's own gate assignments (via the server) ----
+let sched = null                      // { byGate: Map(ref -> flights[]), byNum: Map('UA1147' -> flights[]), at }
+async function pollGates() {
+  try {
+    const d = await api('/api/gates')
+    if (d && d.flights) {
+      const byGate = new Map(), byNum = new Map()
+      for (const f of d.flights) {
+        const g = f.gate.toUpperCase(); (byGate.get(g) || byGate.set(g, []).get(g)).push(f)
+        for (const k of [f.al + f.n, ...(f.cs || [])]) (byNum.get(k) || byNum.set(k, []).get(k)).push(f)
+      }
+      for (const l of byGate.values()) l.sort((x, y) => x.sch - y.sch)
+      sched = { byGate, byNum, at: Date.now() }
+      gateCache.at = 0
+    }
+  } catch (e) { console.warn('gates', e) }
+  setTimeout(pollGates, 5 * 60e3)
+}
+// is there enough schedule around right now to trust it? (the feed rolls to tomorrow in the evening)
+function schedCovers(t) {
+  if (!sched) return false
+  let n = 0
+  for (const l of sched.byGate.values()) for (const f of l) if (Math.abs(f.sch - t) < 90 * 60e3) n++
+  const hr = +chicago(t, { hour: 'numeric', hour12: false }) % 24
+  return n > 25 || hr >= 22 || hr < 6        // overnight we only need tomorrow's first departures
+}
+const flightTime = f => f.act || f.est || f.sch
+// The flight occupying a gate now: a recent arrival, else the next departure (overnight: the first one tomorrow)
+function gateFlight(ref, t) {
+  if (!sched || !ref) return null
+  let list = sched.byGate.get(ref)
+  if (!list) { const base = ref.replace(/[A-Z]$/, ''); list = sched.byGate.get(base) }
+  if (!list) return null
+  const hr = +chicago(t, { hour: 'numeric', hour12: false }) % 24
+  const ahead = hr >= 21 || hr < 6 ? 11 * 3600e3 : 80 * 60e3
+  const arr = list.filter(f => f.t === 'a' && f.act && t - f.act < 50 * 60e3 && f.act <= t).at(-1)
+  const dep = list.find(f => f.t === 'd' && !(f.act && f.act < t) && f.status !== 'Cancelled' && flightTime(f) > t - 15 * 60e3 && flightTime(f) - t < ahead)
+  if (!arr && !dep) return null
+  return { arr, dep }
+}
+// match a live callsign (e.g. UAL1147 or SKW5432) to the schedule
+function schedFor(callsign) {
+  if (!sched || !callsign) return null
+  const m = /^([A-Z]{3})(\d+)/.exec(callsign); if (!m) return null
+  const iata = AIRLINES[m[1]]?.iata, cands = [iata, ...(PARENTS[m[1]] || [])].filter(Boolean)
+  for (const c of cands) { const l = sched.byNum.get(c + m[2]); if (l) return l }
+  return null
+}
+// the schedule record that matters for a tracked plane: its arrival if inbound or just landed, else its departure
+function schedRecord(p) {
+  const l = schedFor(p.flight); if (!l) return null
+  const inbound = p.arrived || p.parkedReal || ['final', 'descent', 'rollout'].includes(p.phase) || (!p.ground && p.vs < -300)
+  const pool = l.filter(f => f.t === (inbound ? 'a' : 'd'))
+  if (!pool.length) return null
+  const t = now()
+  return pool.reduce((b, f) => Math.abs(flightTime(f) - t) < Math.abs(flightTime(b) - t) ? f : b)
+}
+const fmtFlight = f => `${f.al} ${f.n}`
+function schedLine(f) {
+  if (!f) return ''
+  const when = fmtTime(flightTime(f)), late = f.remarks && !/ON TIME/i.test(f.remarks) ? ` (${f.remarks.toLowerCase()})` : ''
+  return f.t === 'd' ? `departs ${when} to ${f.city}${late}` : `arrived ${when} from ${f.city}`
+}
+// Real flights that went quiet at the gate (from the server), keyed by hex
+const parkedReal = new Map(), retired = new Map()
+let pendingSelect = null
+function gateSpot(g, shape) {
+  const a = g.hdg * Math.PI / 180, L = shape.len / 2
+  return [g.nose[0] - Math.sin(a) * (L + 6), g.nose[1] - Math.cos(a) * (L + 6)]
+}
+function syncParked(list) {
+  const seenHex = new Set()
+  for (const a of list) {
+    seenHex.add(a.hex)
+    if (planes.has(a.hex)) continue
+    let p = parkedReal.get(a.hex)
+    if (!p) {
+      const [x, y] = toXY(a.lat, a.lon), shape = shapeOf(a.type, a.cat), old = retired.get(a.hex)
+      // which gate is it at?
+      let gate = null, bd = 70
+      for (const g of gates) { const s = gateSpot(g, shape), d = Math.hypot(s[0] - x, s[1] - y); if (d < bd) { bd = d; gate = g } }
+      const spot = gate ? gateSpot(gate, shape) : [x, y], hdg = gate ? gate.hdg : (a.track || 0)
+      p = { ...(old || {}), hex: a.hex, flight: a.flight, reg: a.reg, type: a.type, desc: a.desc, op: a.op, year: a.year, cat: a.cat, squawk: '',
+        shape, liv: liveryOf(a.flight), airline: airlineOf(a.flight), x: spot[0], y: spot[1], dx: spot[0], dy: spot[1], dh: hdg, track: hdg,
+        alt: 0, dalt: 0, vs: 0, gs: 0, ground: true, phase: 'parked', parkedReal: true, parkedAt: a.parkedAt, arrived: old?.arrived,
+        gate: gate?.ref || '', gateIdx: gate ? gate.i : -1, hist: old?.hist || [], log: old?.log || [] }
+      const where = gate ? `gate ${gate.ref}` : 'a remote stand'
+      p.phaseText = `Parked at ${where} since ${fmtTime(a.parkedAt)}`
+      if (!p.log.some(e => e.who === 'Parked')) p.log.unshift({ t: a.parkedAt, who: 'Parked', text: `At ${where}; transponder off.` })
+      parkedReal.set(a.hex, p)
+      if (p.flight && !routes.has(p.flight)) routeQueue.push(p.flight)
+    }
+    if (pendingSelect === a.hex) { pendingSelect = null; selected = p; renderPlane(true) }
+  }
+  for (const hex of [...parkedReal.keys()]) if (!seenHex.has(hex) || planes.has(hex)) { if (selected === parkedReal.get(hex)) deselect(); parkedReal.delete(hex) }
+  gateCache.at = 0
+}
 function buildGates() {
   const tpts = MAP.terminal.flatMap(f => f.p)
   const nearT = q => { let m = 1e9; for (const t of tpts) { const d = (t[0] - q[0]) ** 2 + (t[1] - q[1]) ** 2; if (d < m) m = d } return Math.sqrt(m) }
@@ -1600,6 +1741,13 @@ function buildGates() {
     const hdg = (Math.atan2(nose[0] - tail[0], nose[1] - tail[1]) * 180 / Math.PI + 360) % 360
     gates.push({ i, ref, group, nose, hdg, L })
   })
+  // OpenStreetMap often maps one gate as several overlapping stand lines (e.g. C10 and C10A for different
+  // aircraft sizes); keep one per spot, preferring the plain gate number and the longest line
+  const score = g => (/[A-Z]$/.test(g.ref.slice(1)) ? 0 : 100) + g.L
+  gates.sort((x, y) => score(y) - score(x))
+  const kept = []
+  for (const g of gates) if (!kept.some(k => Math.hypot(k.nose[0] - g.nose[0], k.nose[1] - g.nose[1]) < 22)) kept.push(g)
+  gates = kept
 }
 // Jet bridges: one per terminal gate, anchored on the nearest terminal wall beside the nose.
 function doorOf(x, y, hdg, shape) {
@@ -1623,7 +1771,7 @@ function buildBridges() {
       const x = p[0] + dx * t, y = p[1] + dy * t, d = Math.hypot(x - door[0], y - door[1])
       if (d < bd) { bd = d; best = [x, y] }
     }
-    if (!best || bd < 6) continue
+    if (!best || bd < 6 || bd > 48) continue
     // rest position: folded back alongside the nose, about half way out
     g.bridge = { anchor: best, rest: [best[0] + (door[0] - best[0]) * .5, best[1] + (door[1] - best[1]) * .5], cab: null }
   }
@@ -1639,7 +1787,7 @@ function bridges(t, occupants) {
     let target = b.rest, h = 3.2
     if (occ) {
       const d = doorOf(occ.dx, occ.dy, occ.dh, occ.shape)
-      if (Math.hypot(d[0] - b.anchor[0], d[1] - b.anchor[1]) < 80) { target = d; h = WIDE.has(occ.shape.cls) ? 5.2 : occ.shape.cls === 'erj' || occ.shape.cls === 'crj' ? 2.2 : 3.4 }
+      if (Math.hypot(d[0] - b.anchor[0], d[1] - b.anchor[1]) < 55) { target = d; h = WIDE.has(occ.shape.cls) ? 5.2 : occ.shape.cls === 'erj' || occ.shape.cls === 'crj' ? 2.2 : 3.4 }
     }
     if (!b.cab) { b.cab = [...target]; b.h = h }
     const k = 1 - Math.exp(-dt * 1.2)                       // bridges drive slowly
@@ -1650,7 +1798,7 @@ function bridges(t, occupants) {
 }
 function gateOccupants(t) {
   const m = new Map()
-  for (const p of gatePlanes(t)) m.set(+p.hex.slice(4).split(':')[0], p)
+  for (const p of gatePlanes(t)) if (p.gateIdx >= 0) m.set(p.gateIdx, p)
   for (const p of planes.values()) if (p.ground && p.gs < 2) for (const g of gates) {
     if (!g.bridge) continue
     const a = g.hdg * Math.PI / 180
@@ -1672,16 +1820,39 @@ function drawBridges2D(list) {
   }
   screenTransform()
 }
-const hash = (a, b) => { let h = (a * 374761393 + b * 668265263) >>> 0; h = ((h ^ (h >>> 13)) * 1274126177) >>> 0; return (h ^ (h >>> 16)) / 4294967296 }
+const hash = (a, b) => { let h = (a * 374761393 + b * 668265263) >>> 0; h = ((h ^ (h >>> 13)) * 1274126177) >>> 0; return ((h ^ (h >>> 16)) >>> 0) / 4294967296 }
 let gateCache = { at: 0, list: [] }
+const footprint = p => Math.max(p.shape.len, p.shape.span) / 2 * .78
+function overlaps(list, x, y, shape) {
+  const r = Math.max(shape.len, shape.span) / 2 * .78
+  return list.some(q => Math.hypot(q.dx - x, q.dy - y) < r + footprint(q))
+}
 function gatePlanes(t) {
   if (t - gateCache.at < 1000) return gateCache.list
   const hr = +chicago(t, { hour: 'numeric', hour12: false }) % 24
   const occ = hr >= 23 || hr < 6 ? .85 : hr >= 6 && hr < 9 ? .55 : .68
   const live = [...planes.values()].filter(p => p.ground)
-  const prev = new Map(gateCache.list.map(g => [g.hex, g]))
-  const list = []
+  const prev = new Map(gateCache.list.filter(g => g.scenery).map(g => [g.hex, g]))
+  if (selected && selected.scenery) prev.set(selected.hex, selected)
+  const list = [...parkedReal.values()]
+  const taken = new Set(list.map(p => p.gateIdx))
+  const useSched = schedCovers(t)
   for (const g of gates) {
+    if (taken.has(g.i)) continue
+    if (useSched && g.group !== 'cargo') {
+      const gf = gateFlight(g.ref, t)
+      if (!gf) continue
+      const f = gf.arr || gf.dep, icao = icaoOfIata(f.al)
+      const mix = GATE_MIX[g.group].filter(m => m[0] === icao || (PARENTS[m[0]] || []).includes(f.al)).filter(([, ty]) => g.L > 62 || !WIDE.has(shapeOf(ty).cls))
+      const ty = mix.length ? mix[Math.floor(hash(g.i, f.id) * mix.length)][1] : g.L > 70 && g.group === 'M' ? 'B789' : 'B738'
+      const shape = shapeOf(ty), [x, y] = gateSpot(g, shape)
+      if (live.some(p => Math.hypot(p.x - x, p.y - y) < 45) || overlaps(list, x, y, shape)) continue
+      const hex = 'sched' + g.i + ':' + f.id
+      const old = prev.get(hex)
+      list.push(old || { hex, scenery: true, sched: gf, gate: g.ref, gateIdx: g.i, concourse: g.group, flight: '', airline: icao || '', type: ty,
+        liv: icao ? AIRLINES[icao] : GENERIC, shape, dx: x, dy: y, x, y, dh: g.hdg, track: g.hdg, dalt: 0, alt: 0, ground: true, gs: 0, vs: 0, phase: 'parked', hist: [], log: [] })
+      continue
+    }
     const slot = Math.floor((t / 60000 + g.i * 37) / (g.group === 'cargo' ? 240 : 55))   // each gate turns over on its own clock
     if (hash(g.i, slot) > (g.group === 'cargo' ? .3 : occ)) continue
     // pick an airline/type that fits the stand
@@ -1691,10 +1862,10 @@ function gatePlanes(t) {
     for (const m of pool) { if ((pickN -= m[2]) < 0) { choice = m; break } }
     const shape = shapeOf(choice[1]), L = shape.len / 2
     const a = g.hdg * Math.PI / 180, x = g.nose[0] - Math.sin(a) * (L + 6), y = g.nose[1] - Math.cos(a) * (L + 6)
-    if (live.some(p => Math.hypot(p.x - x, p.y - y) < 45)) continue          // a real plane is here
+    if (live.some(p => Math.hypot(p.x - x, p.y - y) < 45) || overlaps(list, x, y, shape)) continue   // a real plane is here, or no room
     const hex = 'gate' + g.i + ':' + slot
     const old = prev.get(hex)
-    list.push(old || { hex, scenery: true, gate: g.ref, flight: '', airline: choice[0], type: choice[1], liv: AIRLINES[choice[0]], shape,
+    list.push(old || { hex, scenery: true, gate: g.ref, gateIdx: g.i, concourse: g.group, flight: '', airline: choice[0], type: choice[1], liv: AIRLINES[choice[0]], shape,
       dx: x, dy: y, x, y, dh: g.hdg, track: g.hdg, dalt: 0, alt: 0, ground: true, gs: 0, vs: 0, phase: 'parked', hist: [], log: [] })
   }
   gateCache = { at: t, list }
@@ -1702,4 +1873,4 @@ function gatePlanes(t) {
 }
 
 // handy for debugging from the console
-window.tinyord = { planes, select, show, towerLog, runwayEvents, cam, goal, v3: () => v3 }
+window.tinyord = { planes, select, show, towerLog, runwayEvents, cam, goal, v3: () => v3, gatePlanes: () => gatePlanes(now()), parkedReal }
