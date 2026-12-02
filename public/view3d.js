@@ -291,7 +291,8 @@ export function create(api) {
       new THREE.Mesh(g.wing, solid(liv.wing === '#9aa3ad' || liv.wing === '#9ba3ab' ? '#c3c9cf' : liv.wing, .5, .35)),
       new THREE.Mesh(g.tail, paint(tx.fin, .35)),
     ]
-    if (g.eng) parts.push(new THREE.Mesh(g.eng, solid(liv.eng, .35, .3)))
+    if (g.eng) parts.push(new THREE.Mesh(g.eng, solid(tx.eng || liv.eng, .35, .3)))
+    if (g.winglets) parts.push(new THREE.Mesh(g.winglets, solid(tx.tip || liv.tail, .4, .1)))
     if (g.intake && !p.scenery) parts.push(new THREE.Mesh(g.intake, solid('#15191e', .6, .4)))
     let gear = null
     if (g.gear) { gear = new THREE.Mesh(g.gear, solid('#2b2f34', .7, .2)); parts.push(gear) }
@@ -331,7 +332,7 @@ export function create(api) {
     const g = buildAircraft(p.shape), liv = p.liv
     const tx = liveryTextures(p.airline, liv, p.airline && api.airlineName(p.airline), g.fuseLen)
     const defs = [[g.fuse, paint(tx.fuse)], [g.wing, solid(liv.wing === '#9aa3ad' || liv.wing === '#9ba3ab' ? '#c3c9cf' : liv.wing, .5, .35)], [g.tail, paint(tx.fin, .35)],
-      [g.eng, solid(liv.eng, .35, .3)], [g.gear, solid('#2b2f34', .7, .2)]].filter(d => d[0])
+      [g.eng, solid(tx.eng || liv.eng, .35, .3)], [g.winglets, solid(tx.tip || liv.tail, .4, .1)], [g.gear, solid('#2b2f34', .7, .2)]].filter(d => d[0])
     const cap = 80
     b = { cap, parts: defs.map(([geo, m]) => { const im = new THREE.InstancedMesh(geo, m, cap); im.castShadow = im.receiveShadow = true; im.count = 0; im.frustumCulled = false; scene.add(im); return im }) }
     gateBatches.set(key, b)

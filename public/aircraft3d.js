@@ -75,12 +75,14 @@ function wingPair({ rootX, span, y, z, rootC, tipC, sweep, dihedral, t, winglet 
     const x = rootX + (span - rootX) * e
     half.push({ o: [x, y + dihedral * (x - rootX), z + sweep * (x - rootX)], c, t: t * (1 - e * .3), cd: [0, 0, 1], td: [0, 1, 0] })
   }
-  if (winglet) {
-    const tip = half.at(-1), h = winglet
-    half.push({ o: [tip.o[0] + h * .25, tip.o[1] + h * .35, tip.o[2] + h * .25], c: tip.c * .8, t: .09, cd: [0, 0, 1], td: [Math.SQRT1_2, Math.SQRT1_2, 0] })
-    half.push({ o: [tip.o[0] + h * .38, tip.o[1] + h, tip.o[2] + h * .75], c: tip.c * .45, t: .09, cd: [0, 0, 1], td: [1, 0, 0] })
-  }
-  return mergeGeometries([loft(half, false), loft(half, true)])
+  const wingG = mergeGeometries([loft(half, false), loft(half, true)])
+  if (!winglet) return wingG
+  const tip = half.at(-1), h = winglet
+  const wl = [{ ...tip, t: .09 },
+    { o: [tip.o[0] + h * .25, tip.o[1] + h * .35, tip.o[2] + h * .25], c: tip.c * .8, t: .09, cd: [0, 0, 1], td: [Math.SQRT1_2, Math.SQRT1_2, 0] },
+    { o: [tip.o[0] + h * .38, tip.o[1] + h, tip.o[2] + h * .75], c: tip.c * .45, t: .09, cd: [0, 0, 1], td: [1, 0, 0] }]
+  wingG.winglets = mergeGeometries([loft(wl, false), loft(wl, true)])
+  return wingG
 }
 function fin({ y, z, rootC, tipC, h, sweep, t }) {
   const secs = [0, 1].map(e => ({ o: [0, y + h * e, z + sweep * h * e], c: rootC + (tipC - rootC) * e, t, cd: [0, 0, 1], td: [1, 0, 0] }))
@@ -156,7 +158,7 @@ export function buildAircraft(sh) {
   Object.assign(out, {
     fuse: f.geo, wing: mergeGeometries([wing, hstab, ...pylons].map(g => { g = g.index ? g.toNonIndexed() : g; g.deleteAttribute('uv'); return g })), tail,
     eng: shells.length ? mergeGeometries(shells) : null, intake: intakes.length ? mergeGeometries(intakes) : null,
-    gear: mergeGeometries(gear), fuseLen: len, wingY, wingZ, wSweep, rootC, finH,
+    winglets: wing.winglets || null, gear: mergeGeometries(gear), fuseLen: len, wingY, wingZ, wSweep, rootC, finH,
     tipL: [-span / 2, wingY + .09 * (span / 2 - R * .7), wingZ + wSweep * (span / 2 - R * .7) + tipC * .3],
   })
   cache.set(sh.cls, out)
