@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Tiny ORD</title>
+<meta name="description" content="A tiny, live O'Hare: real flights land, taxi and take off over Chicago, under real Chicago weather." />
+<meta property="og:title" content="Tiny ORD" />
+<meta property="og:description" content="A tiny, live O'Hare: real flights land, taxi and take off over Chicago, under real Chicago weather." />
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet" />
+<link rel="preload" href="/ord-map.json" as="fetch" crossorigin />
+<link rel="preload" href="/ord-sim.json" as="fetch" crossorigin />
+<style>
+:root {
+  --ink: #17202a; --soft: #5d6873; --faint: #8b949c; --line: rgb(23 32 42 / .09);
+  --card: rgb(255 255 255 / .94); --card-solid: #fff; --chip: #f0f3f5; --accent: #41b6e6; --red: #e4002b;
+  --shadow: 0 1px 2px rgb(10 20 30 / .08), 0 8px 28px rgb(10 20 30 / .16);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --ink: #e9eef2; --soft: #a8b3bc; --faint: #78838c; --line: rgb(255 255 255 / .09);
+    --card: rgb(22 28 36 / .92); --card-solid: #161c24; --chip: #232b35; --shadow: 0 1px 2px rgb(0 0 0 / .3), 0 10px 30px rgb(0 0 0 / .45); }
+}
+:root[data-theme="dark"] { --ink: #e9eef2; --soft: #a8b3bc; --faint: #78838c; --line: rgb(255 255 255 / .09);
+    --card: rgb(22 28 36 / .92); --card-solid: #161c24; --chip: #232b35; --shadow: 0 1px 2px rgb(0 0 0 / .3), 0 10px 30px rgb(0 0 0 / .45); }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: #6f7a84; color: var(--ink);
+  font: 13px/1.45 Figtree, system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+canvas#map { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; display: block; }
+canvas#map.dragging { cursor: grabbing; }
+canvas#map.hovering { cursor: pointer; }
+button { font: inherit; color: inherit; }
+a { color: inherit; }
+
+/* ---- panel ---- */
+#hud { position: fixed; left: 12px; top: 12px; width: 288px; max-height: calc(100% - 24px); display: flex; flex-direction: column;
+  background: var(--card); backdrop-filter: blur(14px) saturate(1.3); -webkit-backdrop-filter: blur(14px) saturate(1.3);
+  border-radius: 12px; box-shadow: var(--shadow); overflow: hidden; transition: opacity .4s, transform .4s; z-index: 5; }
+body.tv #hud, body.tv #legend { opacity: 0; transform: translateY(-8px); pointer-events: none; }
+.page { display: none; flex-direction: column; min-height: 0; }
+.page.on { display: flex; }
+.head { display: flex; align-items: center; gap: 8px; padding: 12px 12px 8px 14px; }
+.head h1, .head h2 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: -.01em; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.head h1 .star { color: var(--red); font-size: 13px; vertical-align: 1px; margin: 0 1px; }
+.icon { width: 28px; height: 28px; display: grid; place-items: center; border: 0; background: transparent; border-radius: 7px; cursor: pointer; color: var(--soft); flex: none; }
+.icon:hover { background: var(--chip); color: var(--ink); }
+.icon[aria-pressed="true"] { color: var(--accent); }
+.icon svg { width: 17px; height: 17px; }
+.body { padding: 0 14px 14px; overflow: auto; min-height: 0; }
+.intro { color: var(--soft); margin: 0 0 10px; }
+#search { width: 100%; border: 0; outline: 0; background: var(--chip); border-radius: 8px; padding: 8px 10px; font: inherit; color: var(--ink);
+  text-transform: uppercase; margin-bottom: 8px; display: none; }
+#search::placeholder { text-transform: none; color: var(--faint); }
+body.searching #search { display: block; }
+#search-results { list-style: none; margin: 0 0 8px; padding: 0; display: none; }
+body.searching #search-results { display: block; }
+#search-results li button { width: 100%; text-align: left; border: 0; background: transparent; padding: 6px 8px; border-radius: 7px; cursor: pointer; display: flex; gap: 8px; align-items: center; }
+#search-results li button:hover { background: var(--chip); }
+.row-btn { width: 100%; display: flex; align-items: center; justify-content: space-between; border: 0; background: transparent; padding: 7px 0; cursor: pointer; text-align: left; border-top: 1px solid var(--line); }
+.row-btn:first-of-type { border-top: 0; }
+.row-btn::after { content: ""; width: 7px; height: 7px; border-right: 1.5px solid var(--faint); border-top: 1.5px solid var(--faint); transform: rotate(45deg); margin-right: 4px; }
+.row-btn .meta { margin-left: auto; margin-right: 10px; color: var(--faint); font-size: 12px; }
+.stat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 4px 0 10px; }
+.stat { background: var(--chip); border-radius: 8px; padding: 7px 8px 6px; }
+.stat b { display: block; font-size: 17px; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums; line-height: 1.15; }
+.stat span { font-size: 11px; color: var(--soft); }
+.wx { display: flex; align-items: center; gap: 10px; background: var(--chip); border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; }
+.wx .temp { font-size: 22px; font-weight: 700; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+.wx .desc { color: var(--soft); font-size: 12px; line-height: 1.35; }
+.wx .desc b { color: var(--ink); font-weight: 600; }
+h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--faint); font-weight: 600; margin: 14px 0 6px; }
+.runways { display: grid; gap: 4px; }
+.rwy { display: flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
+.rwy .id { font-family: "JetBrains Mono", monospace; font-size: 12px; background: #2b2f33; color: #fff; padding: 1px 6px; border-radius: 4px; min-width: 64px; text-align: center; }
+.rwy .use { color: var(--soft); font-size: 12px; }
+.rwy .use b { font-weight: 600; color: var(--ink); }
+.tag { display: inline-block; font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 99px; background: var(--chip); color: var(--soft); }
+.tag.arr { background: #e3f4fc; color: #0b6b94; } .tag.dep { background: #fde8ec; color: #a8001f; }
+@media (prefers-color-scheme: dark) { .tag.arr { background: #0d3a4d; color: #8fd8f7; } .tag.dep { background: #4a1220; color: #ff9fb1; } }
+.raw { font-family: "JetBrains Mono", monospace; font-size: 11px; color: var(--soft); word-break: break-word; background: var(--chip); padding: 8px; border-radius: 8px; margin: 0; }
+.log { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.log li { font-size: 12px; line-height: 1.35; }
+.log li time { color: var(--faint); font-variant-numeric: tabular-nums; margin-right: 6px; font-size: 11px; }
+.log li .who { font-weight: 600; }
+.log li.atc .who { color: var(--accent); }
+.note { color: var(--faint); font-size: 11.5px; }
+.list { list-style: none; margin: 0; padding: 0; }
+.list li { display: flex; align-items: center; gap: 8px; padding: 5px 0; border-top: 1px solid var(--line); }
+.list li:first-child { border-top: 0; }
+.list li button.link { border: 0; background: none; padding: 0; cursor: pointer; text-align: left; flex: 1; display: flex; gap: 8px; align-items: center; }
+.list .right { margin-left: auto; color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
+
+/* plane page */
+#plane-photo { width: 100%; aspect-ratio: 16/9; background: var(--chip) center/cover no-repeat; display: none; position: relative; }
+#plane-photo.has { display: block; }
+#plane-photo span { position: absolute; right: 6px; bottom: 5px; font-size: 10px; color: #fff; text-shadow: 0 1px 2px #000; }
+#plane-art { width: 100%; height: 120px; display: block; }
+#plane-photo.has + #plane-art { display: none; }
+.route { display: grid; grid-template-columns: 1fr auto 1fr; align-items: start; gap: 6px; margin: 10px 0 4px; }
+.route .code { font-size: 22px; font-weight: 700; letter-spacing: -.02em; }
+.route .city { font-size: 11.5px; color: var(--soft); line-height: 1.25; }
+.route .to { text-align: right; }
+.route .arrow { padding-top: 9px; color: var(--faint); }
+.phase { display: flex; align-items: center; gap: 8px; margin: 8px 0; padding: 8px 10px; background: var(--chip); border-radius: 8px; font-weight: 600; }
+.phase i { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; box-shadow: 0 0 0 3px rgb(65 182 230 / .25); }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 0; }
+dt { color: var(--soft); } dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; font-weight: 500; }
+.swatch { width: 18px; height: 18px; border-radius: 5px; flex: none; position: relative; overflow: hidden; box-shadow: inset 0 0 0 1px rgb(0 0 0 / .1); }
+.swatch::after { content: ""; position: absolute; right: 0; top: 0; bottom: 0; width: 40%; background: var(--tail); }
+
+/* collection */
+.coll-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.coll-grid .card { background: var(--chip); border-radius: 8px; padding: 8px 6px 6px; text-align: center; min-width: 0; }
+.coll-grid .card canvas { width: 100%; height: 44px; display: block; }
+.coll-grid .card b { display: block; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.coll-grid .card span { font-size: 10.5px; color: var(--faint); }
+.coll-grid .card.locked { opacity: .45; }
+.coll-grid .card.locked canvas { filter: grayscale(1) brightness(.6); }
+.badges { display: flex; flex-wrap: wrap; gap: 6px; }
+.badge { font-size: 11.5px; padding: 3px 8px; border-radius: 99px; background: var(--chip); color: var(--faint); }
+.badge.got { background: #fff3c4; color: #6b4e00; }
+@media (prefers-color-scheme: dark) { .badge.got { background: #4a3c08; color: #ffe27a; } }
+
+/* legend / map controls */
+#controls { position: fixed; right: 12px; bottom: 12px; display: flex; flex-direction: column; gap: 6px; z-index: 5; }
+#controls button { width: 36px; height: 36px; border: 0; border-radius: 9px; background: var(--card); box-shadow: var(--shadow); cursor: pointer; display: grid; place-items: center; color: var(--ink); backdrop-filter: blur(10px); }
+#controls svg { width: 18px; height: 18px; }
+#clock { position: fixed; right: 12px; top: 12px; background: var(--card); box-shadow: var(--shadow); border-radius: 10px; padding: 6px 10px; font-variant-numeric: tabular-nums; z-index: 5; text-align: right; backdrop-filter: blur(10px); }
+#clock b { font-size: 15px; letter-spacing: -.01em; display: block; }
+#clock span { font-size: 11px; color: var(--soft); }
+body.tv #clock { opacity: .85; }
+#toast { position: fixed; left: 50%; bottom: 22px; transform: translate(-50%, 20px); background: #111820; color: #fff; padding: 9px 14px; border-radius: 99px; font-weight: 500;
+  box-shadow: 0 6px 24px rgb(0 0 0 / .3); opacity: 0; transition: .35s; pointer-events: none; z-index: 20; max-width: calc(100% - 32px); text-align: center; }
+#toast.on { opacity: 1; transform: translate(-50%, 0); }
+#tv-caption { position: fixed; left: 24px; bottom: 24px; color: #fff; text-shadow: 0 2px 12px rgb(0 0 0 / .6); z-index: 6; opacity: 0; transition: opacity .6s; pointer-events: none; }
+body.tv #tv-caption { opacity: 1; }
+#tv-caption b { display: block; font-size: 34px; font-weight: 700; letter-spacing: -.03em; line-height: 1.05; }
+#tv-caption span { font-size: 16px; opacity: .9; }
+#tv-exit { position: fixed; right: 12px; top: 64px; z-index: 6; display: none; border: 0; border-radius: 99px; padding: 6px 12px; background: rgb(0 0 0 / .45); color: #fff; cursor: pointer; }
+body.tv #tv-exit { display: block; }
+
+/* intro cover */
+#cover { position: fixed; inset: 0; z-index: 30; display: grid; place-items: center; background: radial-gradient(circle at 50% 45%, #e9eef1, #b9c4cc); transition: opacity 1.2s ease, visibility 1.2s; }
+#cover.gone { opacity: 0; visibility: hidden; }
+#cover div { text-align: center; color: #1c2730; }
+#cover h1 { font-size: 44px; margin: 0; letter-spacing: -.04em; font-weight: 700; }
+#cover h1 .star { color: var(--red); font-size: 30px; vertical-align: 6px; margin: 0 4px; }
+#cover p { margin: 6px 0 0; color: #4d5a65; font-size: 14px; }
+#cover .bars { display: flex; justify-content: center; gap: 6px; margin-top: 16px; }
+#cover .bars i { width: 34px; height: 5px; border-radius: 3px; background: var(--accent); opacity: .9; animation: pulse 1.2s infinite ease-in-out; }
+#cover .bars i:nth-child(2) { animation-delay: .15s; } #cover .bars i:nth-child(3) { animation-delay: .3s; }
+@keyframes pulse { 50% { opacity: .25; } }
+body.night-cover #cover { background: radial-gradient(circle at 50% 45%, #2a3443, #0b111b); }
+body.night-cover #cover div { color: #e7edf2; } body.night-cover #cover p { color: #9aa7b2; }
+
+@media (max-width: 640px) {
+  #hud { left: 8px; right: 8px; top: auto; bottom: 8px; width: auto; max-height: 46%; }
+  #controls { bottom: auto; top: 64px; right: 8px; }
+  #clock { right: 8px; top: 8px; }
+  #tv-caption b { font-size: 26px; }
+}
+</style>
+</head>
+<body>
+<canvas id="map" aria-label="Live map of O'Hare International Airport"></canvas>
+
+<aside id="hud" aria-label="Airport and aircraft">
+  <section class="page on" id="page-airport">
+    <div class="head">
+      <h1>Tiny <span class="star">✶</span>ORD</h1>
+      <button class="icon" id="search-toggle" aria-label="Search flights" title="Search flights"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7.75" cy="7.75" r="4.75"/><path d="M11.25 11.25 15 15"/></svg></button>
+    </div>
+    <div class="body">
+      <input id="search" type="search" placeholder="Flight, callsign, or tail" autocomplete="off" spellcheck="false" />
+      <ul id="search-results"></ul>
+      <p class="intro">A small, live model of Chicago O'Hare. Planes, weather, and daylight are real; trains are estimated from the timetable. Poke around: there are a few surprises hidden in here.</p>
+      <div class="wx" id="wx"><div class="temp">--°</div><div class="desc">Loading Chicago weather…</div></div>
+      <div class="stat-grid">
+        <div class="stat"><b id="n-air">–</b><span>in the air</span></div>
+        <div class="stat"><b id="n-taxi">–</b><span>taxiing</span></div>
+        <div class="stat"><b id="n-gate">–</b><span>parked</span></div>
+      </div>
+      <button class="row-btn" data-go="flow">Runways in use <span class="meta" id="flow-meta"></span></button>
+      <button class="row-btn" data-go="tower">Tower <span class="meta" id="tower-meta"></span></button>
+      <button class="row-btn" data-go="board">Arrivals &amp; departures</button>
+      <button class="row-btn" data-go="collection">Collection <span class="meta" id="coll-meta"></span></button>
+      <button class="row-btn" id="tv-open">TV mode</button>
+      <button class="row-btn" data-go="about">About &amp; attribution</button>
+    </div>
+  </section>
+
+  <section class="page" id="page-flow">
+    <div class="head"><button class="icon back" aria-label="Back"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="11.5 15.25 5.25 9 11.5 2.75"/></svg></button><h2>Runways in use</h2></div>
+    <div class="body">
+      <p class="note" id="flow-note">Worked out from the planes actually landing and taking off over the last 20 minutes.</p>
+      <div class="runways" id="runways"></div>
+      <h3>Wind</h3><p id="wind-line" class="note"></p>
+      <h3>METAR</h3><p class="raw" id="metar">…</p>
+    </div>
+  </section>
+
+  <section class="page" id="page-tower">
+    <div class="head"><button class="icon back" aria-label="Back"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="11.5 15.25 5.25 9 11.5 2.75"/></svg></button><h2>O'Hare Tower</h2></div>
+    <div class="body">
+      <p class="note">A re-enactment, not a recording: these calls are written from what the planes are really doing right now.</p>
+      <ol class="log" id="tower-log"></ol>
+    </div>
+  </section>
+
+  <section class="page" id="page-board">
+    <div class="head"><button class="icon back" aria-label="Back"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="11.5 15.25 5.25 9 11.5 2.75"/></svg></button><h2>Arrivals &amp; departures</h2></div>
+    <div class="body">
+      <h3 style="margin-top:0">Inbound</h3><ul class="list" id="board-arr"></ul>
+      <h3>Outbound</h3><ul class="list" id="board-dep"></ul>
+    </div>
+  </section>
+
+  <section class="page" id="page-collection">
+    <div class="head"><button class="icon back" aria-label="Back"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="11.5 15.25 5.25 9 11.5 2.75"/></svg></button><h2>Collection</h2></div>
+    <div class="body">
+      <p class="note" id="coll-count">Every airline you see on the map is collected here.</p>
+      <div class="coll-grid" id="coll-grid"></div>
+      <h3>Discoveries</h3>
+      <div class="badges" id="badges"></div>
+    </div>
+  </section>
+
+  <section class="page" id="page-about">
+    <div class="head"><button class="icon back" aria-label="Back"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="11.5 15.25 5.25 9 11.5 2.75"/></svg></button><h2>About</h2></div>
+    <div class="body">
+      <p class="intro">Tiny ORD is a love letter to O'Hare, inspired by <a href="https://tinysfo.com/" target="_blank" rel="noopener">Tiny SFO</a>.</p>
+      <p class="note">
+        Map data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors<br />
+        Aircraft positions: <a href="https://adsb.fi" target="_blank" rel="noopener">adsb.fi</a><br />
+        Routes &amp; aircraft photos: <a href="https://www.adsbdb.com" target="_blank" rel="noopener">adsbdb</a> / airport-data.com<br />
+        Weather: <a href="https://aviationweather.gov" target="_blank" rel="noopener">aviationweather.gov</a> (KORD METAR)<br />
+        Blue Line &amp; airport train: estimated from timetables<span id="cta-live"></span>
+      </p>
+      <h3>Controls</h3>
+      <p class="note">Drag to pan, scroll or pinch to zoom, click a plane to follow its story. Keys: <b>T</b> TV mode, <b>/</b> search, <b>Esc</b> back.</p>
+    </div>
+  </section>
+
+  <section class="page" id="page-plane">
+    <div class="head">
+      <button class="icon back" aria-label="Back"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="11.5 15.25 5.25 9 11.5 2.75"/></svg></button>
+      <h2 id="p-title">Aircraft</h2>
+      <button class="icon" id="p-follow" aria-label="Follow aircraft" aria-pressed="false" title="Follow"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="9" cy="9" r="2.25"/><path d="M2.75 6.75v-2c0-1.1.9-2 2-2h2M11.25 2.75h2c1.1 0 2 .9 2 2v2M15.25 11.25v2c0 1.1-.9 2-2 2h-2M6.75 15.25h-2c-1.1 0-2-.9-2-2v-2"/></svg></button>
+    </div>
+    <div id="plane-photo"><span></span></div>
+    <canvas id="plane-art"></canvas>
+    <div class="body">
+      <div class="route" id="p-route" hidden>
+        <div><div class="code" id="p-from">—</div><div class="city" id="p-from-city"></div></div>
+        <div class="arrow">→</div>
+        <div class="to"><div class="code" id="p-to">—</div><div class="city" id="p-to-city"></div></div>
+      </div>
+      <div class="phase"><i id="p-dot"></i><span id="p-phase">—</span></div>
+      <dl>
+        <dt>Airline</dt><dd id="p-airline">—</dd>
+        <dt>Aircraft</dt><dd id="p-type">—</dd>
+        <dt>Tail</dt><dd id="p-reg">—</dd>
+        <dt>Built</dt><dd id="p-year">—</dd>
+        <dt>Altitude</dt><dd id="p-alt">—</dd>
+        <dt>Speed</dt><dd id="p-gs">—</dd>
+        <dt>Climb</dt><dd id="p-vs">—</dd>
+        <dt>Heading</dt><dd id="p-hdg">—</dd>
+        <dt>Squawk</dt><dd id="p-sq">—</dd>
+      </dl>
+      <h3>Its story so far</h3>
+      <ol class="log" id="p-log"></ol>
+    </div>
+  </section>
+</aside>
+
+<div id="clock"><b id="clock-time">--:--</b><span id="clock-sub">Chicago</span></div>
+<div id="controls">
+  <button id="zoom-in" aria-label="Zoom in"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M9 4v10M4 9h10"/></svg></button>
+  <button id="zoom-out" aria-label="Zoom out"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 9h10"/></svg></button>
+  <button id="recenter" aria-label="Recenter"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="9" cy="9" r="5.5"/><circle cx="9" cy="9" r="1.6" fill="currentColor"/><path d="M9 1.5v2.5M9 14v2.5M1.5 9H4M14 9h2.5" stroke-linecap="round"/></svg></button>
+</div>
+<div id="tv-caption"><b id="tv-title"></b><span id="tv-sub"></span></div>
+<button id="tv-exit">Exit TV mode</button>
+<div id="toast" role="status"></div>
+<div id="cover"><div><h1>Tiny <span class="star">✶</span>ORD</h1><p>Clearing O'Hare for arrival…</p><div class="bars"><i></i><i></i><i></i></div></div></div>
+<script>
+  // Dark loading cover at night, so the page doesn't flash white before a night map.
+  (function () { const h = new Date().toLocaleString('en-US', { timeZone: 'America/Chicago', hour: 'numeric', hour12: false }) | 0; if (h < 7 || h >= 17) document.body.classList.add('night-cover') })()
+</script>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

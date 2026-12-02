@@ -1,0 +1,1406 @@
+import { sun, darkness, nextSunEvents, ORD } from './sky.js'
+import { AIRLINES, GENERIC, airlineOf, liveryOf, iataToIcao, spoken, flightNumber, shapeOf, drawAircraft, RARE_TYPES } from './airlines.js'
+
+// ---------------------------------------------------------------------------
+// Setup
+// ---------------------------------------------------------------------------
+const $ = id => document.getElementById(id)
+const canvas = $('map'), ctx = canvas.getContext('2d')
+const actors = document.createElement('canvas'), actx = actors.getContext('2d')
+const params = new URLSearchParams(location.search)
+const KX = 111320 * Math.cos(ORD.lat * Math.PI / 180), KY = 110574
+const toXY = (lat, lon) => [(lon - ORD.lon) * KX, (lat - ORD.lat) * KY]
+const CENTER = [0, -60]          // middle of the airfield in metres from the reference point
+const R = 3450                   // radius of the clear "island" before the clouds take over
+const FT = 0.3048, KT = 0.514444
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v))
+const lerp = (a, b, t) => a + (b - a) * t
+const angDiff = (a, b) => ((a - b + 540) % 360) - 180
+const chicago = (ms, o) => new Date(ms).toLocaleString('en-US', { timeZone: 'America/Chicago', ...o })
+const fmtTime = ms => chicago(ms, { hour: 'numeric', minute: '2-digit' })
+const nm = m => m / 1852
+// Data access. Normally the little server relays live feeds; in preview mode (a static copy with no server)
+// the page replays a recorded few minutes of real O'Hare traffic instead.
+const PREVIEW = !!window.TINYORD_PREVIEW
+let replay = null
+async function api(path) {
+  if (!PREVIEW) { const r = await fetch(path, { cache: 'no-store' }); return r.json() }
+  if (!replay) replay = await fetch('replay.json').then(r => r.json())
+  if (path === '/api/live') {
+    const i = Math.floor(Date.now() / 3000) % replay.frames.length
+    if (i < replay.last) { for (const k of [...planes.keys()]) planes.delete(k); if (selected) deselect() }   // the tape loops
+    replay.last = i
+    return { now: Date.now(), aircraft: replay.frames[i] }
+  }
+  if (path === '/api/weather') return replay.weather
+  let m
+  if ((m = path.match(/^\/api\/route\/(.+)$/))) return replay.routes[decodeURIComponent(m[1])] || null
+  return null
+}
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('tinyord.' + k); return v ? JSON.parse(v) : d } catch { return d } },
+  set(k, v) { try { localStorage.setItem('tinyord.' + k, JSON.stringify(v)) } catch {} },
+}
+
+let W = 0, H = 0, DPR = 1
+const cam = { x: CENTER[0], y: CENTER[1], s: 0.1 }
+const goal = { x: CENTER[0], y: CENTER[1], s: 0.1 }
+let fitScale = 0.1
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2)
+  W = innerWidth; H = innerHeight
+  for (const c of [canvas, actors]) { c.width = Math.round(W * DPR); c.height = Math.round(H * DPR) }
+  const prevFit = fitScale
+  fitScale = Math.min(W, H) * 0.5 / (R * 1.02)
+  if (W < 640) fitScale = Math.min(W, H * 0.62) * 0.5 / (R * 0.9)
+  if (!started || Math.abs(cam.s - prevFit) < 1e-6) { cam.s = goal.s = fitScale }
+}
+let started = false
+addEventListener('resize', resize)
+resize()
+
+// world → screen
+const sx = x => W / 2 + (x - cam.x) * cam.s
+const sy = y => H / 2 - (y - cam.y) * cam.s
+const wx = px => cam.x + (px - W / 2) / cam.s
+const wy = py => cam.y - (py - H / 2) / cam.s
+function worldTransform(c = ctx) { c.setTransform(cam.s * DPR, 0, 0, -cam.s * DPR, (W / 2 - cam.x * cam.s) * DPR, (H / 2 + cam.y * cam.s) * DPR) }
+// local frame at world point, rotated to a compass bearing; -y points along the bearing, units are metres
+function localTransform(x, y, bearingDeg, scale = 1, c = ctx) {
+  const t = bearingDeg * Math.PI / 180, k = cam.s * scale * DPR
+  c.setTransform(Math.cos(t) * k, Math.sin(t) * k, -Math.sin(t) * k, Math.cos(t) * k, sx(x) * DPR, sy(y) * DPR)
+}
+function screenTransform(c = ctx) { c.setTransform(DPR, 0, 0, DPR, 0, 0) }
+
+// ---------------------------------------------------------------------------
+// Data
+// ---------------------------------------------------------------------------
+let MAP = null, SIM = null, paths = {}, lights = {}, rwys = []
+let weather = null, wxState = { snow: 0, rain: 0, fog: 0, cover: 0.3, ceiling: 99999, windDir: 270, windKt: 8, gust: 0, temp: 10, desc: '', groundSnow: false }
+const planes = new Map()
+let clockSkew = 0
+const now = () => Date.now() + clockSkew
+
+const season = (() => {
+  const m = new Date().getMonth()
+  return m === 11 || m <= 1 ? 'winter' : m <= 4 ? 'spring' : m <= 7 ? 'summer' : 'fall'
+})()
+const PALETTE = {
+  winter: { land: '#cdc6ae', grass: '#b7b58f', tree: '#a59e86', field: '#c5bf9f' },
+  spring: { land: '#b9c39a', grass: '#9fbd78', tree: '#7ea062', field: '#aec58a' },
+  summer: { land: '#b7bf95', grass: '#97b46e', tree: '#6f9257', field: '#a7bc7f' },
+  fall:   { land: '#c4bd98', grass: '#b0b17a', tree: '#b98e57', field: '#bdb586' },
+}
+const SNOW = { land: '#e9edf0', grass: '#e3e8ec', tree: '#c9d1d6', field: '#edf1f3' }
+
+function poly(p) { const q = new Path2D(); q.moveTo(p[0][0], p[0][1]); for (let i = 1; i < p.length; i++) q.lineTo(p[i][0], p[i][1]); return q }
+function buildPaths() {
+  const P = k => { const p = new Path2D(); for (const f of MAP[k]) p.addPath(poly(f.p)); return p }
+  const closed = k => { const p = new Path2D(); for (const f of MAP[k]) { const q = poly(f.p); q.closePath(); p.addPath(q) } return p }
+  paths.water = closed('water'); paths.green = closed('green'); paths.apron = closed('apron'); paths.parking = closed('parking')
+  paths.terminal = closed('terminal'); paths.hangar = closed('hangar'); paths.building = closed('building')
+  paths.road = P('road'); paths.major = P('major')
+  paths.rail = new Path2D(); paths.tunnel = new Path2D(); paths.atsTrack = new Path2D()
+  for (const f of MAP.rail) (f.t === 'light_rail' ? paths.atsTrack : f.t === 'subway' ? paths.tunnel : paths.rail).addPath(poly(f.p))
+  // taxiways grouped by width so each group is one stroke
+  paths.taxi = {}
+  for (const f of MAP.taxiway) { const w = Math.round(clamp(parseFloat(f.w) || 22, 8, 40)); (paths.taxi[w] ||= new Path2D()).addPath(poly(f.p)) }
+  paths.taxiLine = P('taxiway')
+  paths.stand = P('stand')
+  // runways from the derived data (straight centrelines)
+  rwys = SIM.runways.map(r => {
+    const dx = r.b[0] - r.a[0], dy = r.b[1] - r.a[1], len = Math.hypot(dx, dy)
+    return { ...r, len, ux: dx / len, uy: dy / len, name: r.ids.join('/') }
+  })
+  terminals = MAP.terminal.filter(f => f.n).map(f => {
+    let x = 0, y = 0; for (const q of f.p) { x += q[0]; y += q[1] } x /= f.p.length; y /= f.p.length
+    const n = f.n.replace(/\s*\(Building #\d+\)/, '').replace(' - International', '').replace(' & Concourse E/F Link', '')
+    return { x, y, name: n }
+  })
+  buildLights()
+}
+let terminals = []
+
+function along(points, step, fn) {
+  for (let i = 0; i < points.length - 1; i++) {
+    const [x1, y1] = points[i], [x2, y2] = points[i + 1], L = Math.hypot(x2 - x1, y2 - y1)
+    for (let d = (i ? 0 : step / 2); d < L; d += step) fn(x1 + (x2 - x1) * d / L, y1 + (y2 - y1) * d / L, (x2 - x1) / L, (y2 - y1) / L)
+  }
+}
+function rnd(seed) { let s = seed >>> 0 || 1; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296) }
+function buildLights() {
+  const L = lights = { edge: [], thr: [], end: [], center: [], taxi: [], flood: [], window: [], road: [], beacon: [] }
+  for (const r of rwys) {
+    const nx = -r.uy, ny = r.ux, h = r.w / 2 + 3
+    for (let d = 0; d <= r.len; d += 60) for (const s of [-1, 1]) L.edge.push([r.a[0] + r.ux * d + nx * h * s, r.a[1] + r.uy * d + ny * h * s, d > r.len - 600 || d < 600 ? 1 : 0])
+    for (let d = 8; d < r.len; d += 15) L.center.push([r.a[0] + r.ux * d, r.a[1] + r.uy * d, d < 300 || d > r.len - 300 ? 1 : 0])
+    for (let k = -h; k <= h; k += 4) {
+      L.thr.push([r.a[0] - r.ux * 2 + nx * k, r.a[1] - r.uy * 2 + ny * k]); L.thr.push([r.b[0] + r.ux * 2 + nx * k, r.b[1] + r.uy * 2 + ny * k])
+      L.end.push([r.a[0] + r.ux * 3 + nx * k, r.a[1] + r.uy * 3 + ny * k]); L.end.push([r.b[0] - r.ux * 3 + nx * k, r.b[1] - r.uy * 3 + ny * k])
+    }
+  }
+  for (const f of MAP.taxiway) along(f.p, 32, (x, y) => L.taxi.push([x, y]))
+  const r = rnd(7)
+  for (const f of MAP.apron) along(f.p, 230, (x, y) => L.flood.push([x, y]))
+  for (const f of MAP.terminal) along(f.p, 14, (x, y) => { if (r() < .7) L.window.push([x, y, r()]) })
+  for (const f of MAP.building) if (r() < .3) { const q = f.p[(r() * f.p.length) | 0]; L.window.push([q[0], q[1], r()]) }
+  for (const f of MAP.major) along(f.p, 70, (x, y) => L.road.push([x, y]))
+  for (const f of MAP.parking) along(f.p, 90, (x, y) => L.road.push([x, y]))
+  // tall-structure beacons on hangars and terminals
+  for (const f of MAP.hangar) L.beacon.push(f.p[0])
+}
+
+// ---------------------------------------------------------------------------
+// Sprites
+// ---------------------------------------------------------------------------
+const spriteCache = {}
+function glow(color, core = '#fff') {
+  if (spriteCache[color + core]) return spriteCache[color + core]
+  const c = document.createElement('canvas'); c.width = c.height = 64
+  const g = c.getContext('2d'), gr = g.createRadialGradient(32, 32, 0, 32, 32, 32)
+  gr.addColorStop(0, core); gr.addColorStop(.12, color); gr.addColorStop(.4, color.replace(/[\d.]+\)$/, '0.25)')); gr.addColorStop(1, color.replace(/[\d.]+\)$/, '0)'))
+  g.fillStyle = gr; g.fillRect(0, 0, 64, 64)
+  return spriteCache[color + core] = c
+}
+const GL = {
+  white: glow('rgba(255,250,235,1)'), yellow: glow('rgba(255,205,90,1)', '#fff6d8'), green: glow('rgba(60,255,140,1)', '#e6fff0'),
+  red: glow('rgba(255,40,40,1)', '#ffd6d6'), blue: glow('rgba(70,130,255,1)', '#e0eaff'), sodium: glow('rgba(255,150,50,1)', '#ffe2b8'),
+  warm: glow('rgba(255,190,110,1)', '#fff1d6'), cool: glow('rgba(180,215,255,1)', '#ffffff'), amber: glow('rgba(255,160,0,1)', '#fff0c0'),
+  xmasR: glow('rgba(255,60,60,1)', '#ffe0e0'), xmasG: glow('rgba(60,230,110,1)', '#e0ffe8'),
+}
+function dot(img, x, y, px) { ctx.drawImage(img, sx(x) - px / 2, sy(y) - px / 2, px, px) }
+
+// ---------------------------------------------------------------------------
+// Clouds
+// ---------------------------------------------------------------------------
+let cloudCanvas = null, cloudKey = ''
+const R2 = R * 2.6
+function buildClouds() {
+  const key = Math.round(wxState.cover * 4) + ':' + (wxState.fog > .3)
+  if (key === cloudKey) return
+  cloudKey = key
+  const N = 1400, c = document.createElement('canvas'); c.width = c.height = N
+  const g = c.getContext('2d'), k = N / (2 * R2)
+  const inner = R * (1.0 - wxState.cover * .12 - (wxState.fog > .3 ? .08 : 0))
+  g.translate(N / 2, N / 2)
+  const r = rnd(42)
+  const blob = (x, y, rad, col) => { const gr = g.createRadialGradient(x, y, 0, x, y, rad); gr.addColorStop(0, col); gr.addColorStop(1, col.replace(/[\d.]+\)$/, '0)')); g.fillStyle = gr; g.beginPath(); g.arc(x, y, rad, 0, 7); g.fill() }
+  // soft outer wall
+  const wall = g.createRadialGradient(0, 0, inner * k * 1.05, 0, 0, R2 * k)
+  wall.addColorStop(0, 'rgba(226,231,235,0)'); wall.addColorStop(.1, 'rgba(226,231,235,.75)'); wall.addColorStop(.25, 'rgba(226,231,235,.97)'); wall.addColorStop(1, 'rgba(226,231,235,1)')
+  g.fillStyle = wall; g.fillRect(-N / 2, -N / 2, N, N)
+  for (let i = 0; i < 1600; i++) {
+    const a = r() * Math.PI * 2, t = Math.pow(r(), .8), d = inner * (0.9 + t * 0.7)
+    const x = Math.cos(a) * d * k, y = Math.sin(a) * d * k, rad = (220 + r() * 520) * k * (0.6 + t)
+    blob(x + rad * .2, y + rad * .25, rad * 1.05, 'rgba(130,142,154,0.22)')
+    blob(x, y, rad, `rgba(${238 + r() * 14 | 0},${241 + r() * 12 | 0},${244 + r() * 10 | 0},${0.5 + t * 0.45})`)
+  }
+  cloudCanvas = c
+}
+let topsPattern = null
+function drawCloudTops() {
+  if (!topsPattern) {
+    const N = 512, c = document.createElement('canvas'); c.width = c.height = N
+    const g = c.getContext('2d'), r = rnd(5)
+    for (let i = 0; i < 160; i++) {
+      const x = r() * N, y = r() * N, rad = 20 + r() * 70
+      for (const [dx, dy] of [[0, 0], [N, 0], [-N, 0], [0, N], [0, -N]]) {
+        const gr = g.createRadialGradient(x + dx, y + dy, 0, x + dx, y + dy, rad)
+        const sh = r() < .5
+        gr.addColorStop(0, sh ? 'rgba(170,180,190,.18)' : 'rgba(255,255,255,.5)'); gr.addColorStop(1, 'rgba(255,255,255,0)')
+        g.fillStyle = gr; g.beginPath(); g.arc(x + dx, y + dy, rad, 0, 7); g.fill()
+      }
+    }
+    topsPattern = ctx.createPattern(c, 'repeat')
+  }
+  const k = cam.s * 8 * DPR  // one pattern pixel = 8 m
+  topsPattern.setTransform(new DOMMatrix([k, 0, 0, k, (W / 2 - cam.x * cam.s) * DPR, (H / 2 + cam.y * cam.s) * DPR]))
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = topsPattern; ctx.fillRect(0, 0, canvas.width, canvas.height); screenTransform()
+}
+function drawClouds(t) {
+  if (!cloudCanvas) return
+  const N = cloudCanvas.width, scale = (2 * R2) / N
+  const drift = Math.sin(t / 90000) * 0.01
+  const k = cam.s * scale * DPR, a = drift
+  ctx.setTransform(Math.cos(a) * k, Math.sin(a) * k, -Math.sin(a) * k, Math.cos(a) * k, sx(CENTER[0]) * DPR, sy(CENTER[1]) * DPR)
+  ctx.drawImage(cloudCanvas, -N / 2, -N / 2)
+  screenTransform()
+}
+
+// ---------------------------------------------------------------------------
+// Map drawing
+// ---------------------------------------------------------------------------
+function drawMap(t, night) {
+  const pal = wxState.groundSnow ? SNOW : PALETTE[season]
+  const s = cam.s
+  worldTransform()
+  ctx.save()
+  ctx.beginPath(); ctx.arc(CENTER[0], CENTER[1], R * 1.45, 0, 7); ctx.clip()
+  ctx.fillStyle = pal.land; ctx.fillRect(-R * 2, -R * 2, R * 4, R * 4)
+  ctx.fillStyle = pal.grass; ctx.fill(paths.green)
+  ctx.fillStyle = wxState.groundSnow ? '#cfdbe3' : '#7aa3b8'; ctx.fill(paths.water)
+  ctx.fillStyle = wxState.groundSnow ? '#d5dadd' : '#c7c8c6'; ctx.fill(paths.parking)
+  // roads
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round'
+  ctx.strokeStyle = wxState.groundSnow ? '#c7ccd0' : '#e9e5da'; ctx.lineWidth = Math.max(7, 1.2 / s); ctx.stroke(paths.road)
+  ctx.strokeStyle = '#a9a59b'; ctx.lineWidth = Math.max(16, 2.4 / s); ctx.stroke(paths.major)
+  ctx.strokeStyle = wxState.groundSnow ? '#d9dde0' : '#f6f2e6'; ctx.lineWidth = Math.max(12, 1.6 / s); ctx.stroke(paths.major)
+  // rail
+  ctx.strokeStyle = '#7d8187'; ctx.lineWidth = Math.max(3, 1 / s); ctx.setLineDash([]); ctx.stroke(paths.rail)
+  ctx.strokeStyle = 'rgb(60 100 160 / .25)'; ctx.lineWidth = Math.max(6, 1 / s); ctx.stroke(paths.tunnel)
+  ctx.strokeStyle = '#9097a0'; ctx.lineWidth = Math.max(4, 1 / s); ctx.stroke(paths.atsTrack)
+  // airside pavement
+  ctx.fillStyle = wxState.groundSnow ? '#b9bfc4' : '#b3b7ba'; ctx.fill(paths.apron)
+  ctx.strokeStyle = wxState.groundSnow ? '#a9afb5' : '#a3a8ad'; ctx.lineCap = 'round'
+  for (const w in paths.taxi) { ctx.lineWidth = +w; ctx.stroke(paths.taxi[w]) }
+  if (s > 0.35) { ctx.strokeStyle = 'rgb(240 196 40 / .85)'; ctx.lineWidth = Math.max(0.35, 0.8 / s); ctx.stroke(paths.taxiLine) }
+  if (s > 0.6) { ctx.strokeStyle = 'rgb(240 196 40 / .7)'; ctx.lineWidth = Math.max(0.3, 0.7 / s); ctx.stroke(paths.stand) }
+  // runways
+  ctx.lineCap = 'butt'
+  for (const r of rwys) {
+    ctx.strokeStyle = '#4e5359'; ctx.lineWidth = r.w + 7
+    ctx.beginPath(); ctx.moveTo(r.a[0] - r.ux * 30, r.a[1] - r.uy * 30); ctx.lineTo(r.b[0] + r.ux * 30, r.b[1] + r.uy * 30); ctx.stroke()
+  }
+  if (s > 0.09) drawRunwayMarkings(s)
+  worldTransform()
+  // shadows then buildings
+  const sh = shadowVec(14)
+  if (sh) {
+    ctx.save(); ctx.translate(sh[0], sh[1]); ctx.fillStyle = `rgb(40 50 60 / ${0.22 * (1 - night)})`
+    ctx.fill(paths.building); ctx.fill(paths.hangar); ctx.fill(paths.terminal); ctx.restore()
+  }
+  ctx.fillStyle = wxState.groundSnow ? '#f4f6f8' : '#d8d3ca'; ctx.fill(paths.building)
+  ctx.fillStyle = wxState.groundSnow ? '#f1f4f6' : '#c9d1d8'; ctx.fill(paths.hangar)
+  ctx.fillStyle = wxState.groundSnow ? '#f7f9fa' : '#eef0f1'; ctx.fill(paths.terminal)
+  ctx.strokeStyle = 'rgb(70 80 90 / .35)'; ctx.lineWidth = Math.max(0.6, 0.9 / s); ctx.stroke(paths.terminal)
+  ctx.restore()
+}
+function drawRunwayMarkings(s) {
+  for (const r of rwys) {
+    const ends = [[r.a, r.hdg, r.ids[0]], [r.b, (r.hdg + 180) % 360, r.ids[1]]]
+    for (const [p, hdg, id] of ends) {
+      // local frame at threshold, looking down the runway
+      localTransform(p[0], p[1], hdg)
+      ctx.fillStyle = 'rgb(244 246 248 / .92)'
+      const half = r.w / 2 - 3, n = r.w > 50 ? 16 : 12, gap = (half * 2) / n
+      for (let i = 0; i < n; i++) { const x = -half + i * gap + gap * .2; if (Math.abs(x + gap * .3) < 2) continue; ctx.fillRect(x, -51, gap * .6, 45) }
+      ctx.font = '700 20px "JetBrains Mono", monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
+      ctx.fillText(id, 0, -88)
+      // touchdown zone bars
+      for (const d of [150, 300, 450]) for (const sgn of [-1, 1]) ctx.fillRect(sgn * half * .55 - 3, -d - 22, 6, 22)
+      ctx.fillRect(-half * .55 - 5, -330 - 45, 10, 45); ctx.fillRect(half * .55 - 5, -330 - 45, 10, 45)
+    }
+    localTransform(r.a[0], r.a[1], r.hdg)
+    ctx.fillStyle = 'rgb(244 246 248 / .85)'
+    for (let d = 130; d < r.len - 130; d += 60) ctx.fillRect(-0.45, -d - 36, 0.9, 36)
+  }
+  screenTransform()
+}
+function shadowVec(h) {
+  const sp = sun(now())
+  if (sp.elev < 2) return null
+  const len = h / Math.tan(Math.max(sp.elev, 10) * Math.PI / 180)
+  const a = (sp.az + 180) * Math.PI / 180
+  return [Math.sin(a) * len, Math.cos(a) * len]
+}
+
+// Night lights layer (additive)
+function drawLights(t, night, active) {
+  if (night < 0.05 && wxState.fog < 0.3) return
+  const k = Math.max(night, wxState.fog * .7)
+  ctx.globalCompositeOperation = 'lighter'
+  ctx.globalAlpha = clamp(k * 1.2, 0, 1)
+  const s = cam.s, z = clamp(s * 9, 1.6, 7)
+  const vis = (x, y) => { const X = sx(x), Y = sy(y); return X > -20 && Y > -20 && X < W + 20 && Y < H + 20 }
+  const xmas = new Date().getMonth() === 11
+  const base = ctx.globalAlpha
+  ctx.globalAlpha = base * .45
+  for (const [x, y, a] of lights.window) if (vis(x, y)) dot(xmas && a < .35 ? (a < .17 ? GL.xmasR : GL.xmasG) : (a < .7 ? GL.warm : GL.cool), x, y, Math.min(z, 4.5) * (.7 + a * .5))
+  for (const [x, y] of lights.road) if (vis(x, y)) dot(GL.sodium, x, y, z * 1.6)
+  ctx.globalAlpha = base * .35
+  for (const [x, y] of lights.flood) if (vis(x, y)) dot(GL.sodium, x, y, clamp(s * 70, 5, 34))
+  ctx.globalAlpha = base
+  if (s > 0.08) for (const [x, y] of lights.taxi) if (vis(x, y)) dot(GL.green, x, y, z * .9)
+  for (const [x, y, y2] of lights.edge) if (vis(x, y)) dot(y2 ? GL.yellow : GL.white, x, y, z * 1.25)
+  if (s > 0.12) for (const [x, y, red] of lights.center) if (vis(x, y)) dot(red ? GL.red : GL.white, x, y, z * .8)
+  for (const [x, y] of lights.thr) if (vis(x, y)) dot(GL.green, x, y, z * 1.2)
+  for (const [x, y] of lights.end) if (vis(x, y)) dot(GL.red, x, y, z * 1.1)
+  // approach lights + sequenced flashers ("the rabbit") on runways in use for landing
+  for (const end of active.arr) {
+    const r = end.r, sgn = end.atA ? -1 : 1, p = end.atA ? r.a : r.b
+    const nx = -r.uy, ny = r.ux
+    for (let d = 60; d <= 900; d += 30) {
+      const x = p[0] + r.ux * d * sgn, y = p[1] + r.uy * d * sgn
+      dot(GL.white, x, y, z * 1.4)
+      if (d % 300 === 0) for (let q = -15; q <= 15; q += 5) dot(GL.white, x + nx * q, y + ny * q, z * 1.1)
+    }
+    const phase = (t / 500) % 1, d = 900 - phase * 840
+    const x = p[0] + r.ux * d * sgn, y = p[1] + r.uy * d * sgn
+    dot(GL.cool, x, y, z * 5)
+  }
+  for (const [x, y] of lights.beacon) if ((t / 1000 + x) % 1.5 < .2) dot(GL.red, x, y, z * 2.5)
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over'
+}
+
+// Easter egg: the neon tunnel between Concourses B and C, and the Brachiosaurus in Terminal 1
+const NEON = [[-176, 96], [-262, 82], [-352, 70]]
+const DINO = [-120, 150]
+function drawEggs(t, night) {
+  if (cam.s < 0.55) return
+  worldTransform()
+  ctx.save()
+  ctx.lineCap = 'round'; ctx.lineWidth = 6
+  const a = 0.25 + night * 0.75
+  ctx.globalCompositeOperation = night > .3 ? 'lighter' : 'source-over'
+  for (let i = 0; i < 6; i++) {
+    ctx.strokeStyle = `hsla(${(t / 20 + i * 60) % 360}, 100%, 60%, ${a * .55})`
+    ctx.setLineDash([14, 70]); ctx.lineDashOffset = -t / 30 - i * 14
+    ctx.beginPath(); ctx.moveTo(...NEON[0]); for (const p of NEON.slice(1)) ctx.lineTo(...p); ctx.stroke()
+  }
+  ctx.restore()
+  if (cam.s > 1.4) {
+    localTransform(DINO[0], DINO[1], 300, 1)
+    ctx.fillStyle = 'rgb(120 98 70 / .9)'; ctx.font = '700 20px Figtree'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
+    ctx.fillText('🦕', 0, 0)
+    screenTransform()
+  }
+}
+
+// Wind socks beside the busiest thresholds
+let socks = []
+function placeSocks() {
+  socks = []
+  for (const r of rwys.slice(0, 5)) { const nx = -r.uy, ny = r.ux; socks.push([r.a[0] + r.ux * 300 + nx * (r.w / 2 + 90), r.a[1] + r.uy * 300 + ny * (r.w / 2 + 90)]) }
+}
+function drawSocks(t) {
+  if (cam.s < 0.3) return
+  const to = (wxState.windDir + 180) % 360, kt = wxState.windKt + Math.sin(t / 700) * (wxState.gust ? 3 : .6)
+  const ext = clamp(kt / 15, .25, 1)
+  for (const [x, y] of socks) {
+    localTransform(x, y, to + Math.sin(t / 900 + x) * 6)
+    ctx.fillStyle = '#555'; ctx.beginPath(); ctx.arc(0, 0, 1, 0, 7); ctx.fill()
+    for (let i = 0; i < 5; i++) {
+      const y0 = -i * 3.2 * ext, y1 = -(i + 1) * 3.2 * ext, w0 = 1.6 - i * .2, w1 = 1.6 - (i + 1) * .2
+      ctx.fillStyle = i % 2 ? '#f7f7f7' : '#ff6a13'
+      ctx.beginPath(); ctx.moveTo(-w0, y0); ctx.lineTo(w0, y0); ctx.lineTo(w1, y1); ctx.lineTo(-w1, y1); ctx.fill()
+    }
+  }
+  screenTransform()
+}
+
+// ---------------------------------------------------------------------------
+// Trains: CTA Blue Line (O'Hare branch) and the airport's ATS people mover
+// ---------------------------------------------------------------------------
+function pathAt(path, s) {
+  if (!path._cum) { path._cum = [0]; for (let i = 1; i < path.length; i++) path._cum.push(path._cum[i - 1] + Math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1])); path._len = path._cum.at(-1) }
+  s = clamp(s, 0, path._len)
+  let lo = 0, hi = path.length - 1
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (path._cum[m] <= s) lo = m; else hi = m }
+  const a = path[lo], b = path[hi], L = path._cum[hi] - path._cum[lo] || 1, f = (s - path._cum[lo]) / L
+  return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, Math.atan2(b[0] - a[0], b[1] - a[1]) * 180 / Math.PI]
+}
+// distance covered after e seconds on a D-metre hop with a trapezoid speed profile
+function hop(e, D, v = 16, a = 0.9) {
+  const ta = v / a, da = v * ta / 2
+  if (2 * da > D) { const tp = Math.sqrt(D / a); return e < tp ? a * e * e / 2 : e < 2 * tp ? D - a * (2 * tp - e) ** 2 / 2 : D }
+  const tc = (D - 2 * da) / v
+  if (e < ta) return a * e * e / 2
+  if (e < ta + tc) return da + v * (e - ta)
+  if (e < 2 * ta + tc) { const r = 2 * ta + tc - e; return D - a * r * r / 2 }
+  return D
+}
+function hopTime(D, v = 16, a = 0.9) { const ta = v / a, da = v * ta / 2; return 2 * da > D ? 2 * Math.sqrt(D / a) : 2 * ta + (D - 2 * da) / v }
+function blueHeadway(ms) {
+  const h = +chicago(ms, { hour: 'numeric', hour12: false }) % 24
+  return (h >= 6 && h < 9) || (h >= 15 && h < 19) ? 7 * 60 : h >= 9 && h < 15 ? 9 * 60 : h >= 19 ? 12 * 60 : h >= 1 && h < 5 ? 20 * 60 : 15 * 60
+}
+let ctaLive = null
+function projectOnto(path, x, y) {
+  pathAt(path, 0)
+  let best = 1e18, s = 0
+  for (let i = 0; i < path.length - 1; i++) {
+    const [ax, ay] = path[i], [bx, by] = path[i + 1], L = path._cum[i + 1] - path._cum[i] || 1e-9
+    const f = clamp(((x - ax) * (bx - ax) + (y - ay) * (by - ay)) / L / L, 0, 1)
+    const d = Math.hypot(ax + (bx - ax) * f - x, ay + (by - ay) * f - y)
+    if (d < best) { best = d; s = path._cum[i] + f * L }
+  }
+  return { s, d: best }
+}
+// With a CTA Train Tracker key on the server, real Blue Line positions replace the timetable estimate.
+async function pollCTA() {
+  try {
+    const c = await api('/api/cta')
+    const list = c?.ctatt?.route?.[0]?.train
+    if (!list) return
+    ctaLive = []
+    for (const t of [].concat(list)) {
+      const [x, y] = toXY(+t.lat, +t.lon), pr = projectOnto(SIM.blue, x, y)
+      if (pr.d > 300) continue
+      const hd = +t.heading, east = hd > 20 && hd < 160
+      ctaLive.push({ s: pr.s, dir: east ? 1 : -1, id: 'cta' + t.rn, dest: t.destNm, next: t.nextStaNm, live: true })
+    }
+    $('cta-live').textContent = ' (Blue Line positions are live from CTA Train Tracker)'
+    setTimeout(pollCTA, 15000)
+  } catch {}
+}
+function blueTrains(ms) {
+  const path = SIM.blue; pathAt(path, 0)
+  const ros = SIM.blueStops[1][1], Lp = path._len
+  const out = [], hw = blueHeadway(ms) * 1000
+  const v = 17
+  const t1 = hopTime(ros, v), dwell = 25
+  for (let dir of [0, 1]) {
+    const offset = dir ? hw * .45 : 0
+    const base = Math.floor((ms - offset) / hw)
+    for (let k = base - 3; k <= base; k++) {
+      const e = (ms - offset - k * hw) / 1000
+      let s
+      if (dir === 0) { // leaving O'Hare eastbound to the Loop
+        if (e < 40) s = 0
+        else if (e < 40 + t1) s = hop(e - 40, ros, v)
+        else if (e < 40 + t1 + dwell) s = ros
+        else s = ros + Math.min(v * (e - 40 - t1 - dwell) * .9, Lp - ros + 400)
+        if (s > Lp + 200) continue
+        out.push({ s, dir: 1, id: 'b' + k, dest: 'Forest Park', next: s < ros ? 'Rosemont' : 'Cumberland' })
+      } else {       // arriving from the city, terminating at O'Hare
+        const tin = (Lp - ros) / (v * .9)
+        if (e < tin) s = Lp + 200 - v * .9 * e
+        else if (e < tin + dwell) s = ros
+        else if (e < tin + dwell + t1) s = ros - hop(e - tin - dwell, ros, v)
+        else if (e < tin + dwell + t1 + 90) s = 0
+        else continue
+        if (s > Lp + 100) continue
+        out.push({ s: Math.max(0, s), dir: -1, id: 'i' + k, dest: "O'Hare", next: s > ros ? 'Rosemont' : "O'Hare" })
+      }
+    }
+  }
+  return out
+}
+let atsPlan = null
+function atsTrains(ms) {
+  const path = SIM.ats; pathAt(path, 0)
+  if (!atsPlan) {
+    const stops = SIM.atsStops.map(s => s[1]), legs = []
+    const seq = [...stops, ...stops.slice(0, -1).reverse()]
+    let T = 0
+    for (let i = 0; i < seq.length; i++) {
+      const dw = i === 0 || i === stops.length - 1 ? 60 : 32
+      legs.push({ t0: T, t1: T + dw, s: seq[i], dir: i < stops.length - 1 ? 1 : -1, stop: SIM.atsStops[stops.indexOf(seq[i])][0] }); T += dw
+      if (i < seq.length - 1) { const D = Math.abs(seq[i + 1] - seq[i]), dt = hopTime(D, 13, 1); legs.push({ t0: T, t1: T + dt, from: seq[i], to: seq[i + 1], dir: seq[i + 1] > seq[i] ? 1 : -1 }); T += dt }
+      else { const D = seq[0] - seq[i]; if (D) { const dt = hopTime(Math.abs(D), 13, 1); legs.push({ t0: T, t1: T + dt, from: seq[i], to: seq[0], dir: -1 }); T += dt } }
+    }
+    atsPlan = { legs, T }
+  }
+  const out = [], n = 3
+  for (let i = 0; i < n; i++) {
+    const e = ((ms / 1000 + i * atsPlan.T / n) % atsPlan.T)
+    const leg = atsPlan.legs.find(l => e >= l.t0 && e < l.t1) || atsPlan.legs[0]
+    const s = leg.s ?? leg.from + Math.sign(leg.to - leg.from) * hop(e - leg.t0, Math.abs(leg.to - leg.from), 13, 1)
+    out.push({ s, dir: leg.dir, id: 'ats' + i, stop: leg.stop })
+  }
+  return out
+}
+let trainsNow = []
+function drawTrains(ms, night) {
+  trainsNow = []
+  const draw = (path, list, cars, carLen, colour, stripe, line, w) => {
+    for (const tr of list) {
+      const head = pathAt(path, tr.s)
+      trainsNow.push({ ...tr, x: head[0], y: head[1], line })
+      if (cam.s < 0.12) { worldTransform(); ctx.fillStyle = stripe; ctx.beginPath(); ctx.arc(head[0], head[1], 3 / cam.s, 0, 7); ctx.fill(); continue }
+      for (let c = 0; c < cars; c++) {
+        const s = tr.s - tr.dir * (c * (carLen + 1) + carLen / 2)
+        const [x, y, b] = pathAt(path, s)
+        const off = tr.dir > 0 ? w * .9 : -w * .9
+        localTransform(x, y, b)
+        ctx.fillStyle = colour; ctx.beginPath(); ctx.roundRect(-w / 2 + off, -carLen / 2, w, carLen, .8); ctx.fill()
+        ctx.fillStyle = stripe; ctx.fillRect(-w / 2 + off, -carLen / 2 + 1, w, carLen - 2 > 0 ? .9 : 0); ctx.fillRect(-w / 2 + off, carLen / 2 - 1.9, w, .9)
+        if (night > .2) { ctx.globalCompositeOperation = 'lighter'; ctx.fillStyle = `rgb(255 230 170 / ${.5 * night})`; ctx.fillRect(-w / 2 + off + .3, -carLen / 2 + 2, w - .6, carLen - 4); ctx.globalCompositeOperation = 'source-over' }
+      }
+    }
+    screenTransform()
+  }
+  draw(SIM.blue, ctaLive || blueTrains(ms), 8, 14.6, '#d9dee3', '#00a1de', 'blue', 3.1)
+  draw(SIM.ats, atsTrains(ms), 4, 12, '#f4f5f6', '#1b6fd1', 'ats', 2.8)
+}
+
+// Road traffic: little cars on the expressways that ring the airport
+let cars = []
+function buildCars() {
+  const r = rnd(99)
+  for (const f of MAP.major) {
+    let L = 0; for (let i = 1; i < f.p.length; i++) L += Math.hypot(f.p[i][0] - f.p[i - 1][0], f.p[i][1] - f.p[i - 1][1])
+    if (L < 250) continue
+    f.p._cum = null
+    const n = Math.round(L / 140)
+    for (let i = 0; i < n; i++) cars.push({ p: f.p, L, s0: r() * L, v: 22 + r() * 10, c: ['#c8ccd0', '#2f3338', '#8e1b1b', '#e5e7e9', '#3b4f6b', '#6b6f73'][(r() * 6) | 0] })
+  }
+}
+function drawCars(ms, night) {
+  if (cam.s < 0.15) return
+  const h = +chicago(ms, { hour: 'numeric', hour12: false }) % 24
+  const busy = h >= 6 && h < 21 ? 1 : h >= 22 || h < 5 ? .3 : .6
+  for (let i = 0; i < cars.length; i++) {
+    if ((i % 10) / 10 >= busy) continue
+    const c = cars[i], s = (c.s0 + c.v * ms / 1000) % c.L
+    const [x, y, b] = pathAt(c.p, s)
+    if ((x - CENTER[0]) ** 2 + (y - CENTER[1]) ** 2 > (R * 1.3) ** 2) continue
+    const X = sx(x), Y = sy(y); if (X < -20 || Y < -20 || X > W + 20 || Y > H + 20) continue
+    localTransform(x, y, b)
+    ctx.fillStyle = c.c; ctx.fillRect(1.2, -2.3, 1.8, 4.6)
+    if (night > .2) {
+      ctx.globalCompositeOperation = 'lighter'
+      ctx.fillStyle = `rgb(255 250 220 / ${.7 * night})`; ctx.beginPath(); ctx.moveTo(1.5, -2.3); ctx.lineTo(-.5, -14); ctx.lineTo(5, -14); ctx.lineTo(2.7, -2.3); ctx.fill()
+      ctx.fillStyle = `rgb(255 30 30 / ${.9 * night})`; ctx.fillRect(1.2, 2, 1.8, .6)
+      ctx.globalCompositeOperation = 'source-over'
+    }
+  }
+  screenTransform()
+}
+
+// ---------------------------------------------------------------------------
+// Aircraft
+// ---------------------------------------------------------------------------
+const towerLog = []            // global re-enacted ATC
+const runwayEvents = []        // {t, id, kind:'arr'|'dep'}
+const routes = new Map()       // callsign -> route | null
+const routeQueue = []
+let selected = null, following = false
+
+function onRunway(x, y, pad = 20) {
+  for (const r of rwys) {
+    const dx = x - r.a[0], dy = y - r.a[1]
+    const al = dx * r.ux + dy * r.uy, cr = -dx * r.uy + dy * r.ux
+    if (al > -60 && al < r.len + 60 && Math.abs(cr) < r.w / 2 + pad) return { r, al }
+  }
+  return null
+}
+// runway end a plane is lined up with on approach (behind the threshold, aligned)
+function finalFor(p) {
+  let best = null
+  for (const r of rwys) for (const atA of [true, false]) {
+    const hdg = atA ? r.hdg : (r.hdg + 180) % 360
+    if (Math.abs(angDiff(p.track, hdg)) > 22) continue
+    const thr = atA ? r.a : r.b, ux = atA ? r.ux : -r.ux, uy = atA ? r.uy : -r.uy
+    const dx = p.x - thr[0], dy = p.y - thr[1]
+    const al = dx * ux + dy * uy, cr = Math.abs(-dx * uy + dy * ux)
+    if (al > 200 || al < -22000) continue
+    if (cr > 250 + Math.abs(al) * 0.06) continue
+    const gsAlt = Math.abs(al) * Math.tan(3 * Math.PI / 180) / FT
+    if (p.alt > gsAlt + 1800) continue
+    if (!best || cr < best.cr) best = { r, atA, id: atA ? r.ids[0] : r.ids[1], dist: -al, cr }
+  }
+  return best
+}
+function departureFor(p) {
+  for (const r of rwys) for (const atA of [true, false]) {
+    const hdg = atA ? r.hdg : (r.hdg + 180) % 360
+    if (Math.abs(angDiff(p.track, hdg)) > 25) continue
+    const thr = atA ? r.a : r.b, ux = atA ? r.ux : -r.ux, uy = atA ? r.uy : -r.uy
+    const dx = p.x - thr[0], dy = p.y - thr[1], al = dx * ux + dy * uy, cr = Math.abs(-dx * uy + dy * ux)
+    if (al > 0 && al < r.len + 9000 && cr < 300 + Math.max(0, al - r.len) * .12) return { r, id: atA ? r.ids[0] : r.ids[1] }
+  }
+  return null
+}
+function nearestTerminal(x, y, max = 320) {
+  let best = null, bd = max
+  for (const t of terminals) { const d = Math.hypot(t.x - x, t.y - y); if (d < bd) { bd = d; best = t } }
+  return best
+}
+function compass(x, y) {
+  const b = (Math.atan2(x - CENTER[0], y - CENTER[1]) * 180 / Math.PI + 360) % 360
+  return ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest'][Math.round(b / 45) % 8]
+}
+const ft = v => Math.round(v).toLocaleString('en-US')
+
+function say(p, who, text, global = true) {
+  const e = { t: now(), who, text, hex: p.hex }
+  p.log.unshift(e); if (p.log.length > 30) p.log.pop()
+  if (global) { towerLog.unshift(e); if (towerLog.length > 80) towerLog.pop(); renderTower() }
+}
+function runwayEvent(id, kind) {
+  runwayEvents.push({ t: now(), id, kind })
+  while (runwayEvents.length && now() - runwayEvents[0].t > 40 * 60e3) runwayEvents.shift()
+}
+
+function classify(p) {
+  const prevPhase = p.phase
+  const call = spoken(p.flight) || p.reg
+  let ph, text, rwy = null
+  const dist = Math.hypot(p.x - CENTER[0], p.y - CENTER[1])
+  if (p.ground) {
+    const on = onRunway(p.x, p.y, 8)
+    if (on && p.gs > 35) {
+      const accel = p.gsTrend > 0.5
+      const hdg = Math.abs(angDiff(p.track, on.r.hdg)) < 90 ? 0 : 1
+      rwy = on.r.ids[hdg]
+      if (accel || (prevPhase === 'lineup' || prevPhase === 'taxi')) { ph = 'takeoff'; text = `Taking off from ${rwy}` }
+      else { ph = 'rollout'; text = `Rolling out on ${rwy}` }
+      if (prevPhase && prevPhase !== 'rollout' && prevPhase !== 'takeoff' && ph === 'rollout' && p.wasAir) ph = 'rollout'
+    } else if (on && p.gs < 8 && Math.abs(angDiff(p.track, on.r.hdg)) % 180 < 12 && prevPhase === 'taxi') {
+      rwy = on.r.ids[Math.abs(angDiff(p.track, on.r.hdg)) < 90 ? 0 : 1]; ph = 'lineup'; text = `Lined up on ${rwy}`
+    } else if (p.gs >= 3) {
+      ph = 'taxi'
+      const t = nearestTerminal(p.x, p.y, 260)
+      text = p.arrived ? `Taxiing in${t ? ' to ' + t.name : ''}` : on ? `Crossing runway ${on.r.name}` : 'Taxiing out'
+    } else {
+      const t = nearestTerminal(p.x, p.y, 220)
+      ph = 'parked'; text = t ? `At the gate, ${t.name}` : 'Parked on the ramp'
+    }
+  } else {
+    const fin = p.alt < 7000 && p.vs < 600 ? finalFor(p) : null
+    const dep = !fin && p.alt < 9000 && p.vs > 200 ? departureFor(p) : null
+    if (fin) { ph = 'final'; rwy = fin.id; text = `On final for ${fin.id} · ${nm(fin.dist).toFixed(1)} mi out` }
+    else if (dep && dist < 20000) { ph = 'climb'; rwy = dep.id; text = `Departed ${dep.id}, climbing through ${ft(p.alt)} ft` }
+    else if (p.vs < -400 && p.alt < 14000) { ph = 'descent'; text = `Descending into Chicago, ${ft(p.alt)} ft` }
+    else if (p.vs > 400 && p.alt < 18000) { ph = 'climb'; text = `Climbing out of Chicago, ${ft(p.alt)} ft` }
+    else { ph = 'over'; text = p.alt >= 18000 ? `Passing overhead at FL${Math.round(p.alt / 100)}` : `Flying ${compass(p.x, p.y)} of the field at ${ft(p.alt)} ft` }
+  }
+  p.phase = ph; p.phaseText = text; p.rwy = rwy
+  // ---- story & tower re-enactment ----
+  if (!prevPhase) {
+    const where = Math.hypot(p.x - CENTER[0], p.y - CENTER[1]) > 2500 ? `${nm(dist).toFixed(0)} mi ${compass(p.x, p.y)} of O'Hare` : 'on the field'
+    say(p, 'Spotted', p.ground ? `${text}.` : `${where}, ${ft(p.alt)} ft.`, false)
+    if (ph === 'final') {
+      p.clearedLand = rwy
+      if (nm(Math.hypot(p.x - CENTER[0], p.y - CENTER[1])) < 12) say(p, 'Tower', `${call}, runway ${rwy}, cleared to land.`)
+    }
+    if (ph === 'climb' && rwy && dist < 15000) { p.departLogged = true; runwayEvent(rwy, 'dep'); say(p, 'Departure', `${call}, Chicago Departure, radar contact. Climb and maintain one zero thousand.`) }
+    if (ph === 'takeoff') say(p, 'Tower', `${call}, runway ${rwy}, cleared for takeoff.`)
+    return
+  }
+  if (ph === prevPhase && !(ph === 'final' && p.rwy !== p.clearedLand)) return
+  if (ph === 'final' && p.clearedLand !== rwy) {
+    p.clearedLand = rwy
+    const w = wxState.windDir === 'VRB' ? 'wind variable' : `wind ${String(Math.round(wxState.windDir / 10) * 10).padStart(3, '0')} at ${wxState.windKt}`
+    say(p, 'Tower', `${call}, ${w}, runway ${rwy}, cleared to land.`)
+  }
+  if (ph === 'rollout' && prevPhase !== 'rollout') {
+    p.arrived = true; runwayEvent(rwy, 'arr')
+    say(p, 'Touchdown', `Landed on ${rwy} at ${Math.round(p.gs + 10)} kt.`, false)
+    say(p, 'Tower', `${call}, welcome to Chicago. Turn right at the next high speed, contact Ground.`)
+  }
+  if (prevPhase === 'final' && ph === 'over' && p.alt > 1200 && p.vs > 300) say(p, 'Tower', `${call}, go around. Fly runway heading, climb and maintain three thousand.`)
+  if (ph === 'taxi' && prevPhase === 'parked' && !p.arrived) {
+    const r = busiest('dep')
+    say(p, 'Ground', `${call}, ${r ? 'runway ' + r + ', ' : ''}taxi via the inner, hold short as published.`)
+  }
+  if (ph === 'parked' && (prevPhase === 'taxi' || prevPhase === 'rollout') && p.arrived) {
+    const t = nearestTerminal(p.x, p.y, 220); say(p, 'Arrived', t ? `Parked at ${t.name}.` : 'Parked on the ramp.', false)
+  }
+  if (ph === 'lineup') say(p, 'Tower', `${call}, runway ${rwy}, line up and wait.`)
+  if (ph === 'takeoff' && prevPhase !== 'takeoff') say(p, 'Tower', `${call}, wind ${String(Math.round(wxState.windDir / 10) * 10).padStart(3, '0')} at ${wxState.windKt}, runway ${rwy}, cleared for takeoff.`)
+  if (!p.ground && (prevPhase === 'takeoff' || prevPhase === 'lineup' || (prevPhase === 'taxi' && !p.arrived))) {
+    const d = departureFor(p); const id = d ? d.id : p.lastRwy
+    if (id) runwayEvent(id, 'dep')
+    say(p, 'Wheels up', `Airborne${id ? ' off ' + id : ''}, ${ft(p.alt)} ft.`, false)
+    say(p, 'Tower', `${call}, contact Chicago Departure. Good day.`)
+  }
+  if (ph === 'climb' && prevPhase === 'over' && rwy && !p.departLogged) { p.departLogged = true; runwayEvent(rwy, 'dep') }
+  if (rwy) p.lastRwy = rwy
+}
+function fin_id(p) { return p.rwy }
+function busiest(kind) {
+  const c = {}; for (const e of runwayEvents) if (e.kind === kind && now() - e.t < 20 * 60e3) c[e.id] = (c[e.id] || 0) + 1
+  return Object.entries(c).sort((a, b) => b[1] - a[1])[0]?.[0]
+}
+
+function ingest(data) {
+  const t = Date.now()
+  clockSkew = 0
+  const seen = new Set()
+  for (const a of data.aircraft) {
+    const [x, y] = toXY(a.lat, a.lon)
+    seen.add(a.hex)
+    let p = planes.get(a.hex)
+    const rt = t - (a.seen || 0) * 1000
+    if (!p) {
+      p = { hex: a.hex, dx: x, dy: y, dh: a.track, dalt: a.alt, log: [], hist: [], first: t }
+      planes.set(a.hex, p)
+      collect(a)
+    }
+    const prevGs = p.gs ?? a.gs
+    const wasGround = p.ground
+    Object.assign(p, { flight: a.flight, reg: a.reg, type: a.type, desc: a.desc, op: a.op, year: a.year, cat: a.cat, squawk: a.squawk,
+      x, y, alt: a.ground ? 0 : a.alt, ground: a.ground || (a.alt < 75 && a.gs < 60), gs: a.gs, vs: a.vs, t: rt, last: t })
+    if (a.gs > 2 || p.track == null) p.track = a.track
+    p.gsTrend = lerp(p.gsTrend || 0, a.gs - prevGs, .6)
+    if (wasGround === false && p.ground) p.wasAir = true
+    p.shape = shapeOf(a.type, a.cat); p.liv = liveryOf(a.flight); p.airline = airlineOf(a.flight)
+    p.hist.push([x, y, p.alt]); if (p.hist.length > 120) p.hist.shift()
+    if (p.flight && !routes.has(p.flight) && !routeQueue.includes(p.flight)) routeQueue.push(p.flight)
+    classify(p)
+    if (['7700', '7600', '7500'].includes(a.squawk)) { if (!p.emerg) { p.emerg = true; toast(`⚠️ ${flightNumber(p.flight)} is squawking ${a.squawk}`); badge('squawk') } }
+  }
+  for (const [hex, p] of planes) if (!seen.has(hex) && Date.now() - p.last > 45e3) { planes.delete(hex); if (selected === p) deselect() }
+  renderCounts(); renderFlow(); renderBoard()
+}
+
+async function poll() {
+  try {
+    const d = await api('/api/live')
+    if (d && d.aircraft) ingest(d)
+  } catch (e) { console.warn('live feed', e) }
+  setTimeout(poll, document.hidden ? 15000 : 3000)
+}
+async function pumpRoutes() {
+  const cs = routeQueue.shift()
+  if (cs && !routes.has(cs)) {
+    routes.set(cs, undefined)
+    try {
+      const d = await api('/api/route/' + encodeURIComponent(cs))
+      const fr = d?.response?.flightroute
+      routes.set(cs, fr ? { from: fr.origin, to: fr.destination, airline: fr.airline } : null)
+      if (selected && selected.flight === cs) renderPlane(true)
+    } catch { routes.set(cs, null) }
+  }
+  setTimeout(pumpRoutes, cs ? 350 : 1500)
+}
+const ORD_PHASES = new Set(['final', 'rollout', 'taxi', 'parked', 'lineup', 'takeoff'])
+function routeOf(p) {
+  const r = p && p.flight ? routes.get(p.flight) : null
+  if (!r) return null
+  const touches = r.from?.iata_code === 'ORD' || r.to?.iata_code === 'ORD'
+  if (!touches && (ORD_PHASES.has(p.phase) || p.arrived || p.departLogged)) return null   // stale route in the database
+  return r
+}
+
+// smooth motion between reports: dead-reckon from the last fix, ease the drawn position towards it
+function advance(p, dt, tnow) {
+  const age = clamp((tnow - p.t) / 1000, 0, 12)
+  let px = p.x, py = p.y
+  if (p.gs > 1.5) { const a = p.track * Math.PI / 180, v = p.gs * KT; px += Math.sin(a) * v * age; py += Math.cos(a) * v * age }
+  let palt = p.alt + (p.ground ? 0 : p.vs * FT / 60 * age / FT)
+  if (p.ground) palt = 0
+  const k = 1 - Math.exp(-dt * 2.5)
+  if (Math.hypot(px - p.dx, py - p.dy) > 3000) { p.dx = px; p.dy = py }
+  p.dx += (px - p.dx) * k; p.dy += (py - p.dy) * k
+  p.dalt += (palt - p.dalt) * k
+  if (p.track != null) p.dh = (p.dh + angDiff(p.track, p.dh) * (1 - Math.exp(-dt * 2)) + 360) % 360
+}
+
+// ---------------------------------------------------------------------------
+// Drawing aircraft
+// ---------------------------------------------------------------------------
+function planeScale(p) {
+  const minLen = 21 / cam.s
+  const base = Math.max(1, minLen / p.shape.len)
+  return base * (1 + clamp(p.dalt, 0, 12000) / 12000 * .45)
+}
+function drawPlane(c, p, t, night) {
+  const k = planeScale(p)
+  const sh = sun(t), sv = sh.elev > 2 ? ((sh.az + 180) * Math.PI / 180) : null
+  // shadow on the ground
+  const altM = p.dalt * FT
+  if (altM < 2500 && sv != null) {
+    const off = 2 + altM * 0.5 / Math.tan(Math.max(sh.elev, 12) * Math.PI / 180) * .35
+    const ox = Math.sin(sv) * off, oy = Math.cos(sv) * off
+    localTransform(p.dx + ox, p.dy + oy, p.dh, k / (1 + clamp(p.dalt, 0, 12000) / 12000 * .45), c)
+    c.globalAlpha = clamp(.32 - altM / 2500 * .25, .05, .32) * (1 - night)
+    drawAircraft(c, p.shape, { body: '#28323a', wing: '#28323a', tail: '#28323a', eng: '#28323a' })
+    c.globalAlpha = 1
+  }
+  localTransform(p.dx, p.dy, p.dh, k, c)
+  if (p === selected) { c.strokeStyle = 'rgba(65,182,230,.9)'; c.lineWidth = 2.2 / (cam.s * k); c.beginPath(); c.arc(0, 0, p.shape.len * .72, 0, 7); c.stroke() }
+  if (p.emerg) { c.strokeStyle = `rgba(228,0,43,${.5 + .5 * Math.sin(t / 150)})`; c.lineWidth = 3 / (cam.s * k); c.beginPath(); c.arc(0, 0, p.shape.len * .9, 0, 7); c.stroke() }
+  drawAircraft(c, p.shape, p.liv, { rotor: t / 40, line: 1.6 / (cam.s * k * DPR) * DPR, lineColor: 'rgba(25,35,45,.55)' })
+}
+function drawPlaneLights(p, t, night) {
+  const k = planeScale(p), S = p.shape.span / 2 * k, L = p.shape.len / 2 * k
+  const moving = p.gs > 3 || !p.ground
+  const a = p.dh * Math.PI / 180, fx = Math.sin(a), fy = Math.cos(a), rx = Math.cos(a), ry = -Math.sin(a)
+  const P = (f, r) => [p.dx + fx * f + rx * r, p.dy + fy * f + ry * r]
+  const px = clamp(cam.s * 9, 3, 9)
+  ctx.globalCompositeOperation = 'lighter'
+  ctx.globalAlpha = clamp(.35 + night, 0, 1)
+  const wingY = -L * .02 - p.shape.sweep * S * .45
+  if (moving || night > .3) { dot(GL.red, ...P(wingY, -S), px * 1.2); dot(GL.green, ...P(wingY, S), px * 1.2); dot(GL.white, ...P(-L, 0), px) }
+  if (moving && (t / 1000 + p.hex.charCodeAt(5) / 20) % 1.1 < .12) dot(GL.red, ...P(0, 0), px * 2.4)
+  if (!p.ground || p.phase === 'takeoff' || p.phase === 'rollout') {
+    const ph = (t / 1000 + p.hex.charCodeAt(4) / 30) % 1.2
+    if (ph < .05 || (ph > .12 && ph < .17)) { dot(GL.cool, ...P(wingY, -S), px * 3); dot(GL.cool, ...P(wingY, S), px * 3) }
+  }
+  // landing / taxi lights pooled on the ground ahead
+  if (night > .25 && (p.dalt < 3000 || p.ground) && moving) {
+    const reach = p.ground ? 60 : 30 + p.dalt * FT * .1
+    const [lx, ly] = P(L + reach * k * .3, 0)
+    ctx.globalAlpha = night * (p.ground && p.gs < 40 ? .35 : .6)
+    dot(GL.white, lx, ly, clamp(reach * cam.s * 1.4, 10, 90))
+  }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over'
+}
+// ground crew around parked jets
+function drawRamp(p, t, night) {
+  if (cam.s < 0.5 || p.phase !== 'parked' || p.shape.len < 25) return
+  const L = p.shape.len / 2
+  localTransform(p.dx, p.dy, p.dh)
+  const h = parseInt(p.hex, 16)
+  ctx.fillStyle = '#f2c230'; ctx.fillRect(-1.2, -L - 7, 2.4, 4)                 // tug
+  ctx.fillStyle = '#e7e9eb'; ctx.fillRect(p.shape.body / 2 + 1, -L * .2, 2.2, 7)  // belt loader
+  if (h % 3) { ctx.fillStyle = '#d23b2e'; ctx.fillRect(-p.shape.body / 2 - 9, L * .1, 2.6, 6.5) } // fuel truck
+  for (let i = 0; i < 3; i++) { ctx.fillStyle = '#7c8791'; ctx.fillRect(p.shape.body / 2 + 4 + i * 2.6, -L * .2 + 8, 2, 3) }
+  if (night > .25 && Math.floor(t / 400 + h) % 2) { screenTransform(); ctx.globalCompositeOperation = 'lighter'; const a = p.dh * Math.PI / 180; dot(GL.amber, p.dx + Math.sin(a) * (L + 5), p.dy + Math.cos(a) * (L + 5), 9); ctx.globalCompositeOperation = 'source-over' }
+  screenTransform()
+}
+
+// Snowplows sweep an idle runway when it snows (an O'Hare winter staple)
+function drawPlows(t, night) {
+  if (wxState.snow < .1 || cam.s < 0.12) return
+  const inUse = new Set([busiest('arr'), busiest('dep')])
+  const r = rwys.find(r => !inUse.has(r.ids[0]) && !inUse.has(r.ids[1])) || rwys[0]
+  const period = r.len / 12, ph = (t / 1000 / period) % 2, d = ph < 1 ? ph * r.len : (2 - ph) * r.len
+  const hdg = ph < 1 ? r.hdg : (r.hdg + 180) % 360
+  for (let i = 0; i < 6; i++) {
+    const x = r.a[0] + r.ux * (d - i * 14 * (ph < 1 ? 1 : -1)), y = r.a[1] + r.uy * (d - i * 14 * (ph < 1 ? 1 : -1))
+    const nx = -r.uy, ny = r.ux, lat = (i - 2.5) * 6
+    localTransform(x + nx * lat, y + ny * lat, hdg)
+    ctx.fillStyle = '#f26a1b'; ctx.fillRect(-1.4, -4, 2.8, 8); ctx.fillStyle = '#ffd54a'; ctx.fillRect(-2.8, -5.2, 5.6, 1.1)
+    screenTransform()
+    if (night > .2 && Math.floor(t / 300 + i) % 2) { ctx.globalCompositeOperation = 'lighter'; dot(GL.amber, x + nx * lat, y + ny * lat, 10); ctx.globalCompositeOperation = 'source-over' }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Weather
+// ---------------------------------------------------------------------------
+const WX_WORDS = { SN: 'snow', RA: 'rain', DZ: 'drizzle', FG: 'fog', BR: 'mist', HZ: 'haze', TS: 'thunderstorms', GR: 'hail', PL: 'ice pellets', SG: 'snow grains', FZ: 'freezing', SH: 'showers', BL: 'blowing', UP: 'precipitation' }
+const COVER = { SKC: 0, CLR: 0, CAVOK: 0, FEW: .2, SCT: .4, BKN: .7, OVC: 1, OVX: 1 }
+function readWeather(m) {
+  if (!m) return
+  weather = m
+  const raw = m.rawOb || ''
+  const wxs = m.wxString || (raw.match(/\s((?:[-+]|VC)?(?:TS|SH|FZ|BL|MI|BC|DR)?(?:DZ|RA|SN|SG|PL|GR|GS|UP|BR|FG|HZ|FU)+)(?=\s)/g) || []).join(' ')
+  const intensity = /\+/.test(wxs) ? 1.6 : /-/.test(wxs) ? .5 : 1
+  const vis = m.visib === '10+' ? 10 : parseFloat(m.visib) || 10
+  const clouds = m.clouds || []
+  const cover = clouds.reduce((a, c) => Math.max(a, COVER[c.cover] ?? 0), 0)
+  const ceil = clouds.filter(c => (COVER[c.cover] ?? 0) >= .7).map(c => c.base).sort((a, b) => a - b)[0] ?? 99999
+  Object.assign(wxState, {
+    snow: /SN|SG|PL/.test(wxs) ? intensity : 0, rain: /RA|DZ|TS/.test(wxs) ? intensity : 0,
+    fog: clamp((5 - vis) / 5, 0, 1) * (/FG|BR|HZ|SN/.test(wxs) || vis < 3 ? 1 : .5), cover, ceiling: ceil,
+    windDir: m.wdir === 'VRB' ? 'VRB' : +m.wdir || 0, windKt: +m.wspd || 0, gust: +m.wgst || 0, temp: m.temp, vis, wxs,
+  })
+  wxState.groundSnow = wxState.snow > 0 || (m.temp != null && m.temp <= -1 && season === 'winter')
+  applyWxOverrides()
+  if (wxState.snow) badge('snow')
+  buildClouds(); renderWeather()
+}
+function applyWxOverrides() {
+  const o = params.get('wx')
+  if (o === 'snow') Object.assign(wxState, { snow: 1.2, groundSnow: true, cover: 1, fog: .25, wxs: 'SN' })
+  if (o === 'rain') Object.assign(wxState, { rain: 1.2, cover: 1, fog: .15, wxs: 'RA' })
+  if (o === 'fog') Object.assign(wxState, { fog: .9, cover: 1, wxs: 'FG' })
+  if (o === 'clear') Object.assign(wxState, { snow: 0, rain: 0, fog: 0, cover: .1, wxs: '' })
+}
+function wxSentence() {
+  const w = wxState
+  const parts = []
+  if (w.wxs) {
+    const t = w.wxs.split(' ')[0]
+    const inten = t.startsWith('-') ? 'Light ' : t.startsWith('+') ? 'Heavy ' : ''
+    const words = Object.entries(WX_WORDS).filter(([k]) => t.includes(k)).map(([, v]) => v)
+    if (words.length) parts.push(inten + words.join(' '))
+  }
+  if (!parts.length) parts.push(w.cover >= 1 ? 'Overcast' : w.cover >= .7 ? 'Mostly cloudy' : w.cover >= .4 ? 'Partly cloudy' : w.cover > 0 ? 'A few clouds' : 'Clear skies')
+  return parts[0][0].toUpperCase() + parts[0].slice(1)
+}
+async function pollWeather() {
+  try { const d = await api('/api/weather'); readWeather(Array.isArray(d) ? d[0] : d) } catch (e) { applyWxOverrides(); buildClouds() }
+  setTimeout(pollWeather, 5 * 60e3)
+}
+// precipitation particles in screen space
+const flakes = Array.from({ length: 420 }, () => ({ x: Math.random(), y: Math.random(), z: .4 + Math.random() * .8, w: Math.random() * 6 }))
+let starMode = false
+function drawPrecip(dt, t, night) {
+  const amt = Math.max(wxState.snow, wxState.rain, starMode ? 1 : 0)
+  if (!amt) return
+  const n = Math.round(flakes.length * clamp(amt / 1.6, .2, 1))
+  const wdir = (wxState.windDir === 'VRB' ? 270 : wxState.windDir) + 180, wk = wxState.windKt
+  const vx = Math.sin(wdir * Math.PI / 180) * wk * .004, vy = -Math.cos(wdir * Math.PI / 180) * wk * .004
+  screenTransform()
+  const snow = wxState.snow || starMode
+  ctx.fillStyle = night > .5 ? 'rgba(220,228,240,.75)' : 'rgba(255,255,255,.9)'
+  ctx.strokeStyle = night > .5 ? 'rgba(170,190,220,.45)' : 'rgba(110,130,150,.45)'; ctx.lineWidth = 1
+  for (let i = 0; i < n; i++) {
+    const f = flakes[i]
+    if (snow) { f.x += (vx + Math.sin(t / 900 + f.w) * .0006) * dt * 60 * f.z; f.y += (.0018 + vy * .3) * dt * 60 * f.z }
+    else { f.x += vx * 3 * dt * 60; f.y += .02 * dt * 60 * f.z }
+    f.x = (f.x + 1) % 1; f.y = (f.y + 1) % 1
+    const X = f.x * W, Y = f.y * H
+    if (starMode) { ctx.fillStyle = '#e4002b'; ctx.font = `${10 + f.z * 8}px Figtree`; ctx.fillText('✶', X, Y) }
+    else if (snow) { ctx.beginPath(); ctx.arc(X, Y, 1 + f.z * 1.4, 0, 7); ctx.fill() }
+    else { ctx.beginPath(); ctx.moveTo(X, Y); ctx.lineTo(X - vx * 300, Y - 12 * f.z); ctx.stroke() }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Frame
+// ---------------------------------------------------------------------------
+let lastFrame = performance.now(), hoverPlane = null
+function activeEnds() {
+  const ids = new Set()
+  for (const e of runwayEvents) if (e.kind === 'arr' && now() - e.t < 20 * 60e3) ids.add(e.id)
+  for (const p of planes.values()) if (p.phase === 'final') ids.add(p.rwy)
+  const arr = []
+  for (const r of rwys) { if (ids.has(r.ids[0])) arr.push({ r, atA: true }); if (ids.has(r.ids[1])) arr.push({ r, atA: false }) }
+  return { arr, ids }
+}
+function frame(tp) {
+  const dt = Math.min(.1, (tp - lastFrame) / 1000); lastFrame = tp
+  const t = now()
+  // camera
+  if (following && selected) { goal.x = selected.dx; goal.y = selected.dy }
+  if (tv.on) tvStep(t)
+  const ke = 1 - Math.exp(-dt * (following || tv.on ? 3 : 10))
+  cam.x += (goal.x - cam.x) * ke; cam.y += (goal.y - cam.y) * ke
+  cam.s = Math.exp(lerp(Math.log(cam.s), Math.log(goal.s), 1 - Math.exp(-dt * 10)))
+  const sky = params.get('sky'), night = sky === 'night' ? 1 : sky === 'dusk' ? .55 : sky === 'day' ? 0 : darkness(t)
+  for (const p of planes.values()) advance(p, dt, t)
+
+  screenTransform()
+  ctx.fillStyle = '#e1e6ea'; ctx.fillRect(0, 0, W, H)
+  drawCloudTops()
+  drawMap(t, night)
+  drawEggs(t, night)
+  drawSocks(t)
+  drawCars(t, night)
+  drawTrains(t, night)
+  drawPlows(t, night)
+  const list = [...planes.values()].sort((a, b) => a.dalt - b.dalt)
+  const low = list.filter(p => p.dalt < 2500), high = list.filter(p => p.dalt >= 2500)
+  for (const p of low) if (onScreen(p)) drawRamp(p, t, night)
+  screenTransform()
+  drawClouds(t)
+  // dusk warmth then night
+  const sp = sun(t)
+  if (sp.elev > -6 && sp.elev < 8 && !sky) { ctx.fillStyle = `rgba(255,140,70,${.13 * (1 - Math.abs(sp.elev - 1) / 7)})`; ctx.fillRect(0, 0, W, H) }
+  if (night > 0) { ctx.fillStyle = `rgba(8,13,32,${.66 * night})`; ctx.fillRect(0, 0, W, H) }
+  if (wxState.fog > .05) { ctx.fillStyle = night > .5 ? `rgba(60,66,80,${wxState.fog * .45})` : `rgba(225,230,234,${wxState.fog * .5})`; ctx.fillRect(0, 0, W, H) }
+  // city glow towards downtown Chicago (east-southeast) after dark
+  if (night > .2) {
+    const gx = sx(CENTER[0] + R * 1.9), gy = sy(CENTER[1] - R * .55), gr = R * 1.6 * cam.s
+    const g = ctx.createRadialGradient(gx, gy, 0, gx, gy, gr); g.addColorStop(0, `rgba(255,150,70,${.14 * night})`); g.addColorStop(1, 'rgba(255,150,70,0)')
+    ctx.globalCompositeOperation = 'lighter'; ctx.fillStyle = g; ctx.fillRect(0, 0, W, H); ctx.globalCompositeOperation = 'source-over'
+  }
+  const act = activeEnds()
+  drawLights(t, night, act)
+  // planes get their own layer so they stay readable at night (lit by the apron floods, not swallowed by the dark)
+  actx.setTransform(1, 0, 0, 1, 0, 0); actx.clearRect(0, 0, actors.width, actors.height)
+  let any = false
+  for (const p of list) if (onScreen(p)) { drawPlane(actx, p, t, night); any = true }
+  if (any) {
+    actx.setTransform(1, 0, 0, 1, 0, 0)
+    if (night > 0) { actx.globalCompositeOperation = 'source-atop'; actx.fillStyle = `rgba(14,20,40,${.38 * night})`; actx.fillRect(0, 0, actors.width, actors.height); actx.globalCompositeOperation = 'source-over' }
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(actors, 0, 0); screenTransform()
+    for (const p of list) if (onScreen(p)) drawPlaneLights(p, t, night)
+  }
+  if (selected) drawTrail(selected)
+  drawPrecip(dt, t, night)
+  drawLabels(t, night)
+  requestAnimationFrame(frame)
+}
+function onScreen(p, m = 80) { const X = sx(p.dx), Y = sy(p.dy); return X > -m && Y > -m && X < W + m && Y < H + m }
+function drawTrail(p) {
+  if (p.hist.length < 2) return
+  worldTransform()
+  ctx.strokeStyle = 'rgba(65,182,230,.75)'; ctx.lineWidth = 2 / cam.s; ctx.setLineDash([6 / cam.s, 5 / cam.s]); ctx.lineJoin = 'round'
+  ctx.beginPath(); ctx.moveTo(p.hist[0][0], p.hist[0][1]); for (const q of p.hist) ctx.lineTo(q[0], q[1]); ctx.lineTo(p.dx, p.dy); ctx.stroke()
+  ctx.setLineDash([]); screenTransform()
+}
+function drawLabels(t, night) {
+  screenTransform()
+  const boxes = []
+  if (cam.s > 0.45) {
+    ctx.font = '600 10.5px Figtree'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
+    const done = new Set()
+    for (const tm of terminals) {
+      if (/Link|Stinger|Signature|Hall of Flags/.test(tm.name) || done.has(tm.name)) continue
+      done.add(tm.name)
+      const X = sx(tm.x), Y = sy(tm.y); if (X < 0 || Y < 0 || X > W || Y > H) continue
+      ctx.lineWidth = 3; ctx.strokeStyle = night > .5 ? 'rgba(10,14,24,.8)' : 'rgba(255,255,255,.85)'; ctx.strokeText(tm.name.toUpperCase(), X, Y)
+      ctx.fillStyle = night > .5 ? '#c7d2dc' : '#56616b'; ctx.fillText(tm.name.toUpperCase(), X, Y)
+      boxes.push([X - 40, Y - 7, 80, 14])
+    }
+    ctx.textAlign = 'left'
+  }
+  const pr = p => (p === selected ? 0 : p === hoverPlane ? 1 : p.ground && p.gs < 3 ? 4 : p.ground ? 3 : 2)
+  const list = [...planes.values()].filter(p => onScreen(p, 0)).sort((a, b) => pr(a) - pr(b))
+  ctx.textBaseline = 'middle'
+  let n = 0
+  for (const p of list) {
+    if (n > 60) break
+    if (p.ground && p.gs < 3 && cam.s < .35 && p !== selected && p !== hoverPlane) continue
+    const name = p.flight || p.reg || p.hex.toUpperCase()
+    const sub = p === selected || p === hoverPlane ? (p.ground ? `${Math.round(p.gs)} kt` : `${ft(p.alt)} ft · ${Math.round(p.gs)} kt`) : ''
+    const k = planeScale(p), off = Math.max(p.shape.span * k * cam.s * .55, 9) + 4
+    const X = sx(p.dx) + off, Y = sy(p.dy) - off * .35
+    ctx.font = '600 11px Figtree'
+    const w = Math.max(ctx.measureText(name).width, sub ? (ctx.font = '500 10px Figtree', ctx.measureText(sub).width) : 0) + 10
+    const h = sub ? 30 : 17
+    const box = [X, Y - h / 2, w, h]
+    if (p !== selected && boxes.some(b => b[0] < box[0] + box[2] && box[0] < b[0] + b[2] && b[1] < box[1] + box[3] && box[1] < b[1] + b[3])) continue
+    boxes.push(box); n++
+    ctx.fillStyle = night > .5 ? 'rgba(14,20,30,.9)' : 'rgba(255,255,255,.9)'
+    ctx.beginPath(); ctx.roundRect(...box, 5); ctx.fill()
+    if (p === selected) { ctx.strokeStyle = 'rgba(65,182,230,.9)'; ctx.lineWidth = 1.5; ctx.stroke() }
+    ctx.fillStyle = night > .5 ? '#eef3f7' : '#18212b'; ctx.font = '600 11px Figtree'
+    ctx.fillText(name, X + 5, sub ? Y - 6 : Y + .5)
+    if (sub) { ctx.font = '500 10px Figtree'; ctx.fillStyle = night > .5 ? '#a9b6c1' : '#5b6670'; ctx.fillText(sub, X + 5, Y + 7) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Panel UI
+// ---------------------------------------------------------------------------
+let page = 'airport'
+function show(name) {
+  page = name
+  for (const el of document.querySelectorAll('.page')) el.classList.toggle('on', el.id === 'page-' + name)
+  if (name === 'collection') renderCollection()
+  if (name === 'tower') renderTower()
+  if (name === 'board') renderBoard()
+  if (name === 'flow') renderFlow()
+}
+document.querySelectorAll('[data-go]').forEach(b => b.onclick = () => show(b.dataset.go))
+document.querySelectorAll('.back').forEach(b => b.onclick = () => { if (page === 'plane') deselect(); show('airport') })
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))
+
+function renderCounts() {
+  let air = 0, taxi = 0, gate = 0
+  for (const p of planes.values()) {
+    if (p.ground) (p.gs >= 3 ? taxi++ : gate++)
+    else if (Math.hypot(p.x - CENTER[0], p.y - CENTER[1]) < 46000) air++
+  }
+  $('n-air').textContent = air; $('n-taxi').textContent = taxi; $('n-gate').textContent = gate
+}
+function renderWeather() {
+  const w = wxState, m = weather
+  const f = w.temp != null ? Math.round(w.temp * 9 / 5 + 32) : null
+  const wind = w.windDir === 'VRB' ? `Variable at ${w.windKt} kt` : w.windKt ? `From ${compassWord(w.windDir)} at ${w.windKt} kt${w.gust ? `, gusts ${w.gust}` : ''}` : 'Calm'
+  $('wx').innerHTML = `<div class="temp">${f != null ? f + '°' : '--'}</div><div class="desc"><b>${esc(wxSentence())}</b><br>${esc(wind)} · ${w.vis >= 10 ? '10+' : w.vis} mi visibility${w.ceiling < 99999 ? `<br>Ceiling ${ft(w.ceiling)} ft` : ''}</div>`
+  $('metar').textContent = m?.rawOb || 'Unavailable'
+  $('wind-line').textContent = w.windDir === 'VRB' ? `Variable at ${w.windKt} knots.` : `${String(w.windDir).padStart(3, '0')}° at ${w.windKt} knots${w.gust ? `, gusting ${w.gust}` : ''}. Planes take off and land into the wind, so it largely decides which runways O'Hare uses.`
+}
+function compassWord(d) { return ['the north', 'the northeast', 'the east', 'the southeast', 'the south', 'the southwest', 'the west', 'the northwest'][Math.round(d / 45) % 8] }
+function renderFlow() {
+  const c = {}
+  for (const e of runwayEvents) if (now() - e.t < 20 * 60e3) { c[e.id] ||= { arr: 0, dep: 0 }; c[e.id][e.kind]++ }
+  for (const p of planes.values()) if (p.phase === 'final') { c[p.rwy] ||= { arr: 0, dep: 0 }; c[p.rwy].fin = (c[p.rwy].fin || 0) + 1 }
+  const ids = Object.keys(c).sort((a, b) => (c[b].arr + c[b].dep + (c[b].fin || 0)) - (c[a].arr + c[a].dep + (c[a].fin || 0)))
+  const west = ids.filter(i => +i.slice(0, 2) >= 22).length, east = ids.filter(i => +i.slice(0, 2) < 22).length
+  $('flow-meta').textContent = ids.length ? (west >= east ? 'West flow' : 'East flow') : ''
+  $('runways').innerHTML = ids.length ? ids.map(id => {
+    const v = c[id], tags = []
+    if (v.arr || v.fin) tags.push(`<span class="tag arr">Arrivals</span>`)
+    if (v.dep) tags.push(`<span class="tag dep">Departures</span>`)
+    const bits = [v.arr && `<b>${v.arr}</b> landed`, v.dep && `<b>${v.dep}</b> departed`, v.fin && `<b>${v.fin}</b> on final`].filter(Boolean).join(' · ')
+    return `<div class="rwy"><span class="id">${esc(id)}</span><span class="use">${bits}</span><span style="margin-left:auto">${tags.join(' ')}</span></div>`
+  }).join('') : '<p class="note">Watching for the first landings and takeoffs…</p>'
+}
+function renderTower() {
+  $('tower-meta').textContent = towerLog.length ? fmtTime(towerLog[0].t) : ''
+  if (page !== 'tower') return
+  $('tower-log').innerHTML = towerLog.slice(0, 50).map(e => `<li class="${e.who === 'Tower' || e.who === 'Ground' ? 'atc' : ''}"><time>${fmtTime(e.t)}</time><span class="who">${esc(e.who)}</span> ${esc(e.text)}</li>`).join('') || '<li class="note">Quiet so far. Calls appear as planes land, taxi and depart.</li>'
+}
+function renderBoard() {
+  if (page !== 'board') return
+  const item = (p, right) => { const l = p.liv; return `<li><button class="link" data-hex="${p.hex}"><span class="swatch" style="background:${l.body};--tail:${l.tail}"></span><span><b>${esc(flightNumber(p.flight) || p.reg)}</b> <span class="note">${esc(routeLabel(p))}</span></span></button><span class="right">${right}</span></li>` }
+  const arr = [...planes.values()].filter(p => !p.ground && (p.phase === 'final' || p.phase === 'descent' || routeOf(p)?.to?.iata_code === 'ORD'))
+    .map(p => ({ p, d: Math.hypot(p.x - CENTER[0], p.y - CENTER[1]) })).sort((a, b) => a.d - b.d).slice(0, 12)
+  const dep = [...planes.values()].filter(p => (p.ground && !p.arrived && p.gs >= 3) || p.phase === 'lineup' || p.phase === 'takeoff' || (!p.ground && p.phase === 'climb'))
+    .sort((a, b) => (a.ground - b.ground) || a.alt - b.alt).slice(0, 12)
+  $('board-arr').innerHTML = arr.map(({ p, d }) => item(p, p.phase === 'final' ? p.rwy + ' · ' + Math.max(1, Math.round(d / (p.gs * KT || 70) / 60)) + ' min' : nm(d).toFixed(0) + ' mi')).join('') || '<li class="note">No arrivals in range.</li>'
+  $('board-dep').innerHTML = dep.map(p => item(p, p.ground ? (p.phase === 'takeoff' ? 'Rolling' : 'Taxiing') : ft(p.alt) + ' ft')).join('') || '<li class="note">Nobody taxiing out right now.</li>'
+  document.querySelectorAll('#page-board [data-hex]').forEach(b => b.onclick = () => select(planes.get(b.dataset.hex), true))
+}
+function routeLabel(p) {
+  const r = routeOf(p)
+  if (!r) return p.type || ''
+  if (r.to?.iata_code === 'ORD') return 'from ' + (r.from?.municipality || r.from?.iata_code)
+  if (r.from?.iata_code === 'ORD') return 'to ' + (r.to?.municipality || r.to?.iata_code)
+  return `${r.from?.iata_code || '?'} → ${r.to?.iata_code || '?'}`
+}
+
+// plane page
+function select(p, fly) {
+  if (!p) return
+  selected = p; following = true
+  $('p-follow').setAttribute('aria-pressed', 'true')
+  if (fly) { goal.s = Math.max(goal.s, 0.7) }
+  if (p.flight && !routes.has(p.flight)) routeQueue.unshift(p.flight)
+  show('plane'); renderPlane(true)
+  loadPhoto(p)
+}
+function deselect() { selected = null; following = false; if (page === 'plane') show('airport') }
+$('p-follow').onclick = () => { following = !following; $('p-follow').setAttribute('aria-pressed', String(following)) }
+async function loadPhoto(p) {
+  const el = $('plane-photo'); el.classList.remove('has'); el.style.backgroundImage = ''
+  drawPlaneArt(p)
+  try {
+    const d = await api('/api/aircraft/' + p.hex)
+    const a = d?.response?.aircraft
+    if (a && selected === p) {
+      p.info = a
+      if (a.url_photo) { const img = new Image(); img.onload = () => { if (selected === p) { el.style.backgroundImage = `url("${a.url_photo}")`; el.classList.add('has'); el.querySelector('span').textContent = 'Photo: airport-data.com' } }; img.src = a.url_photo }
+      renderPlane(true)
+    }
+  } catch {}
+}
+function drawPlaneArt(p) {
+  const c = $('plane-art'), r = c.getBoundingClientRect(), d = Math.min(devicePixelRatio || 1, 2)
+  c.width = (r.width || 288) * d; c.height = 120 * d
+  const g = c.getContext('2d'); g.setTransform(d, 0, 0, d, 0, 0)
+  const night = darkness(now()) > .5
+  const bg = g.createLinearGradient(0, 0, 0, 120); bg.addColorStop(0, night ? '#1a2335' : '#cfe3ef'); bg.addColorStop(1, night ? '#0e1420' : '#eef5f9')
+  g.fillStyle = bg; g.fillRect(0, 0, c.width, 120)
+  const k = 96 / Math.max(p.shape.len, p.shape.span)
+  g.setTransform(d * k, 0, 0, d * k, (r.width || 288) / 2 * d, 60 * d); g.rotate(Math.PI / 2)
+  g.globalAlpha = .18; g.translate(4, 6); drawAircraft(g, p.shape, { body: '#000', wing: '#000', tail: '#000', eng: '#000' }); g.translate(-4, -6); g.globalAlpha = 1
+  drawAircraft(g, p.shape, p.liv)
+}
+function renderPlane(full) {
+  const p = selected; if (!p || page !== 'plane') return
+  const r = routeOf(p), al = p.airline ? AIRLINES[p.airline] : null
+  $('p-title').textContent = p.flight ? flightNumber(p.flight) + (p.flight !== flightNumber(p.flight) ? '' : '') : (p.reg || p.hex.toUpperCase())
+  $('p-route').hidden = !r
+  if (r) {
+    $('p-from').textContent = r.from?.iata_code || '—'; $('p-from-city').textContent = r.from?.municipality || r.from?.name || ''
+    $('p-to').textContent = r.to?.iata_code || '—'; $('p-to-city').textContent = r.to?.municipality || r.to?.name || ''
+  }
+  $('p-phase').textContent = p.phaseText || '—'
+  $('p-dot').style.background = p.ground ? (p.gs > 3 ? '#f2a900' : '#8b949c') : p.phase === 'final' ? '#41b6e6' : '#34c27a'
+  $('p-airline').textContent = al ? al.name : r?.airline?.name || (p.op ? titleCase(p.op) : '—')
+  $('p-type').textContent = p.info ? `${p.info.manufacturer} ${p.info.type}` : (p.desc ? titleCase(p.desc) : p.type || '—')
+  $('p-reg').textContent = p.reg || '—'
+  $('p-year').textContent = p.year ? `${p.year} (${new Date().getFullYear() - p.year} yrs)` : '—'
+  $('p-alt').textContent = p.ground ? 'On the ground' : `${ft(p.alt)} ft`
+  $('p-gs').textContent = `${Math.round(p.gs)} kt · ${Math.round(p.gs * 1.15078)} mph`
+  $('p-vs').textContent = p.ground ? '—' : `${p.vs > 0 ? '+' : ''}${ft(p.vs)} ft/min`
+  $('p-hdg').textContent = `${Math.round(p.track ?? 0)}°`
+  $('p-sq').textContent = p.squawk || '—'
+  $('p-log').innerHTML = p.log.map(e => `<li class="${e.who === 'Tower' || e.who === 'Ground' ? 'atc' : ''}"><time>${fmtTime(e.t)}</time><span class="who">${esc(e.who)}</span> ${esc(e.text)}</li>`).join('')
+}
+const titleCase = s => s.toLowerCase().replace(/\b[a-z]/g, c => c.toUpperCase()).replace(/\bInc\b/, 'Inc.').replace(/\b(Na|Llc|Usa)\b/g, m => m.toUpperCase())
+setInterval(() => { renderPlane(); if (page === 'board') renderBoard() }, 1000)
+
+// ---------------------------------------------------------------------------
+// Search
+// ---------------------------------------------------------------------------
+const searchEl = $('search')
+$('search-toggle').onclick = () => { const on = !document.body.classList.contains('searching'); document.body.classList.toggle('searching', on); if (on) searchEl.focus(); else { searchEl.value = ''; $('search-results').innerHTML = '' } }
+const EGG_WORDS = { PIZZA: '🍕 Deep dish isn\'t served on the airfield, but Terminal 1 has you covered.', 'DEEP DISH': '🍕 Deep dish isn\'t served on the airfield, but Terminal 1 has you covered.', 'HOT DOG': '🌭 Mustard, relish, onions, tomato, pickle, sport peppers, celery salt. No ketchup. Ever.', BEAN: '🫘 The Bean is 17 miles that way →', MIDWAY: '✈️ Wrong airport! Midway is 15 miles southeast.', BEARS: '🐻 Da Bears.', ORD: '✶ O\'Hare\'s code comes from Orchard Field, its name before 1949.' }
+searchEl.oninput = () => {
+  const q = searchEl.value.trim().toUpperCase()
+  if (EGG_WORDS[q]) { toast(EGG_WORDS[q]); badge(q === 'ORD' ? 'orchard' : 'pizza') }
+  const icao = iataToIcao(q)
+  const hits = !q ? [] : [...planes.values()].filter(p => [p.flight, p.reg, icao && p.flight === icao ? p.flight : '', flightNumber(p.flight).replace(' ', ''), p.type].some(v => v && v.toUpperCase().replace(' ', '').includes(q.replace(' ', '')))).slice(0, 8)
+  $('search-results').innerHTML = hits.map(p => `<li><button data-hex="${p.hex}"><span class="swatch" style="background:${p.liv.body};--tail:${p.liv.tail}"></span><b>${esc(flightNumber(p.flight) || p.reg)}</b><span class="note">${esc(p.type)} · ${esc(p.phaseText || '')}</span></button></li>`).join('') || (q ? '<li class="note" style="padding:4px 8px">No match in the sky over O\'Hare right now.</li>' : '')
+  document.querySelectorAll('#search-results [data-hex]').forEach(b => b.onclick = () => { select(planes.get(b.dataset.hex), true); document.body.classList.remove('searching'); searchEl.value = ''; $('search-results').innerHTML = '' })
+}
+searchEl.onkeydown = e => { if (e.key === 'Enter') document.querySelector('#search-results [data-hex]')?.click(); if (e.key === 'Escape') $('search-toggle').click() }
+
+// ---------------------------------------------------------------------------
+// Collection & discoveries
+// ---------------------------------------------------------------------------
+const coll = store.get('collection', { airlines: {}, types: {}, badges: {} })
+const BADGES = {
+  heavy: ['Queen of the Skies', 'Spotted a four-engine jet'], cargo: ['Night freight', 'Spotted a cargo airline'], intl: ['Worldly', 'Five international airlines'],
+  hub: ['Hometown hubs', 'United and American, both'], night: ['Night owl', 'Visited after dark'], snow: ['Lake effect', 'Saw it snow on O\'Hare'],
+  dino: ['Brachiosaurus', 'Found the dinosaur in Terminal 1'], neon: ['The Sky\'s the Limit', 'Found the neon tunnel'], blue: ['Blue Line', 'Clicked a Blue Line train'],
+  ats: ['People mover', 'Found the airport train'], sock: ['Which way?', 'Checked the windsock'], squawk: ['Mayday', 'Saw an emergency squawk'],
+  heli: ['Rotorcraft', 'Spotted a helicopter'], tv: ['Couch potato', 'Watched TV mode'], konami: ['Four stars', 'Entered the code'],
+  pizza: ['Tourist', 'Searched for food'], orchard: ['Orchard Field', 'Asked about the code'], ten: ['Spotter', 'Collected ten airlines'],
+}
+function badge(id) {
+  if (coll.badges[id]) return
+  coll.badges[id] = Date.now(); store.set('collection', coll)
+  if (started) toast(`Discovery: ${BADGES[id][0]}`)
+  $('coll-meta').textContent = Object.keys(coll.airlines).length + ' airlines'
+}
+function collect(a) {
+  const k = airlineOf(a.flight)
+  if (k) {
+    const e = coll.airlines[k] ||= { n: 0, first: Date.now() }
+    e.n++
+    const n = Object.keys(coll.airlines).length
+    if (n >= 10) badge('ten')
+    if (Object.keys(coll.airlines).filter(k => AIRLINES[k].intl).length >= 5) badge('intl')
+    if (AIRLINES[k].cargo) badge('cargo')
+    if (coll.airlines.UAL && coll.airlines.AAL) badge('hub')
+  }
+  if (a.type) coll.types[a.type] = (coll.types[a.type] || 0) + 1
+  if (['A388', 'B744', 'B748', 'B74F', 'A346', 'A343'].includes(a.type)) badge('heavy')
+  if (a.cat === 'A7' || shapeOf(a.type, a.cat).cls === 'heli') badge('heli')
+  store.set('collection', coll)
+  $('coll-meta').textContent = Object.keys(coll.airlines).length + ' airlines'
+}
+function renderCollection() {
+  const keys = Object.keys(AIRLINES).sort((a, b) => (!!coll.airlines[b] - !!coll.airlines[a]) || AIRLINES[a].name.localeCompare(AIRLINES[b].name))
+  const got = keys.filter(k => coll.airlines[k]).length
+  const rare = Object.keys(coll.types).filter(t => RARE_TYPES.has(t))
+  $('coll-count').textContent = `${got} of ${keys.length} airlines spotted · ${Object.keys(coll.types).length} aircraft types${rare.length ? ` (rare: ${rare.join(', ')})` : ''}`
+  $('coll-grid').innerHTML = keys.map(k => { const e = coll.airlines[k]; return `<div class="card${e ? '' : ' locked'}"><canvas data-k="${k}"></canvas><b>${e ? esc(AIRLINES[k].name) : '???'}</b><span>${e ? `seen ${e.n}×` : AIRLINES[k].iata}</span></div>` }).join('')
+  for (const c of document.querySelectorAll('#coll-grid canvas')) {
+    const d = Math.min(devicePixelRatio || 1, 2), w = c.clientWidth || 80
+    c.width = w * d; c.height = 44 * d
+    const g = c.getContext('2d'), sh = shapeOf(AIRLINES[c.dataset.k].regional ? 'CRJ9' : AIRLINES[c.dataset.k].intl ? 'B789' : 'B738')
+    const k = 40 / Math.max(sh.len, sh.span)
+    g.setTransform(d * k, 0, 0, d * k, w / 2 * d, 22 * d); g.rotate(Math.PI / 2 - .5); drawAircraft(g, sh, AIRLINES[c.dataset.k])
+  }
+  $('badges').innerHTML = Object.entries(BADGES).map(([k, [n, d]]) => `<span class="badge${coll.badges[k] ? ' got' : ''}" title="${esc(coll.badges[k] ? d : 'Not found yet')}">${coll.badges[k] ? esc(n) : '???'}</span>`).join('')
+}
+$('coll-meta').textContent = Object.keys(coll.airlines).length + ' airlines'
+
+// ---------------------------------------------------------------------------
+// TV mode: the camera hunts for the most interesting thing happening
+// ---------------------------------------------------------------------------
+const tv = { on: false, target: null, since: 0, start: 0 }
+function tvScore(p) {
+  if (p.phase === 'final') return 100 - nm(p.rwy ? Math.hypot(p.x, p.y) : 9e9) * 4
+  if (p.phase === 'takeoff' || p.phase === 'rollout') return 95
+  if (p.phase === 'lineup') return 80
+  if (p.phase === 'climb' && p.alt < 4000) return 70
+  if (p.phase === 'taxi') return 40 + p.gs
+  return 0
+}
+function tvStep(t) {
+  const cur = tv.target && planes.get(tv.target.hex) ? tv.target : null
+  const stale = !cur || t - tv.since > 40000 || (cur.phase === 'parked') || (!cur.ground && cur.alt > 6000)
+  if (stale) {
+    const cands = [...planes.values()].filter(p => p !== cur && tvScore(p) > 0).sort((a, b) => tvScore(b) - tvScore(a))
+    const next = cands[0] || cur
+    if (next && next !== cur) { tv.target = next; tv.since = t }
+  }
+  const p = tv.target
+  if (p) {
+    goal.x = p.dx; goal.y = p.dy; goal.s = p.ground ? 1.1 : p.alt < 3000 ? .55 : .3
+    $('tv-title').textContent = flightNumber(p.flight) || p.reg
+    const r = routeOf(p), al = p.airline ? AIRLINES[p.airline].name : ''
+    $('tv-sub').textContent = [p.phaseText, r ? routeLabel(p) : '', al].filter(Boolean).join(' · ')
+  } else { goal.x = CENTER[0]; goal.y = CENTER[1]; goal.s = fitScale }
+  if (t - tv.start > 120e3) badge('tv')
+}
+function setTV(on) {
+  tv.on = on; tv.start = now(); tv.target = null; document.body.classList.toggle('tv', on)
+  if (on) { following = false; selected = null; show('airport'); document.documentElement.requestFullscreen?.().catch(() => {}) }
+  else { goal.s = fitScale; goal.x = CENTER[0]; goal.y = CENTER[1]; if (document.fullscreenElement) document.exitFullscreen?.() }
+}
+$('tv-open').onclick = () => setTV(true)
+$('tv-exit').onclick = () => setTV(false)
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+const pointers = new Map()
+let drag = null, pinch = null, moved = 0
+canvas.addEventListener('pointerdown', e => {
+  canvas.setPointerCapture(e.pointerId); pointers.set(e.pointerId, [e.clientX, e.clientY]); moved = 0
+  if (pointers.size === 1) drag = { x: e.clientX, y: e.clientY, cx: goal.x, cy: goal.y }
+  if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinch = { d: Math.hypot(a[0] - b[0], a[1] - b[1]), s: goal.s }; drag = null }
+})
+canvas.addEventListener('pointermove', e => {
+  if (!pointers.has(e.pointerId)) { hover(e.clientX, e.clientY); return }
+  pointers.set(e.pointerId, [e.clientX, e.clientY])
+  if (pinch && pointers.size === 2) { const [a, b] = [...pointers.values()]; zoomTo(pinch.s * Math.hypot(a[0] - b[0], a[1] - b[1]) / pinch.d, (a[0] + b[0]) / 2, (a[1] + b[1]) / 2, true); moved = 99; return }
+  if (drag) {
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y; moved = Math.max(moved, Math.hypot(dx, dy))
+    if (moved > 4) { canvas.classList.add('dragging'); following = false; $('p-follow').setAttribute('aria-pressed', 'false'); if (tv.on) setTV(false)
+      goal.x = drag.cx - dx / cam.s; goal.y = drag.cy + dy / cam.s; cam.x = goal.x; cam.y = goal.y; clampCam() }
+  }
+})
+const up = e => {
+  pointers.delete(e.pointerId); canvas.classList.remove('dragging')
+  if (pointers.size < 2) pinch = null
+  if (drag && moved < 5) click(e.clientX, e.clientY)
+  drag = null
+}
+canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up)
+canvas.addEventListener('wheel', e => { e.preventDefault(); zoomTo(goal.s * Math.exp(-e.deltaY * (e.ctrlKey ? .01 : .0018)), e.clientX, e.clientY) }, { passive: false })
+canvas.addEventListener('dblclick', e => zoomTo(goal.s * 2, e.clientX, e.clientY))
+function zoomTo(s, px, py, instant) {
+  s = clamp(s, fitScale * .55, 8)
+  if (!following || !selected) { const X = wx(px), Y = wy(py); goal.x = X - (px - W / 2) / s; goal.y = Y + (py - H / 2) / s }
+  goal.s = s; if (instant) { cam.s = s; cam.x = goal.x; cam.y = goal.y }
+  clampCam()
+}
+function clampCam() {
+  const d = Math.hypot(goal.x - CENTER[0], goal.y - CENTER[1]), m = R * 1.6
+  if (d > m) { goal.x = CENTER[0] + (goal.x - CENTER[0]) * m / d; goal.y = CENTER[1] + (goal.y - CENTER[1]) * m / d }
+}
+$('zoom-in').onclick = () => zoomTo(goal.s * 1.6, W / 2, H / 2)
+$('zoom-out').onclick = () => zoomTo(goal.s / 1.6, W / 2, H / 2)
+$('recenter').onclick = () => { following = false; goal.x = CENTER[0]; goal.y = CENTER[1]; goal.s = fitScale }
+function pick(px, py) {
+  let best = null, bd = 24
+  for (const p of planes.values()) { const d = Math.hypot(sx(p.dx) - px, sy(p.dy) - py) - Math.min(planeScale(p) * p.shape.len * cam.s * .4, 30); if (d < bd) { bd = d; best = p } }
+  return best
+}
+function hover(px, py) {
+  hoverPlane = pick(px, py)
+  canvas.classList.toggle('hovering', !!hoverPlane)
+}
+function click(px, py) {
+  const p = pick(px, py)
+  if (p) { select(p); return }
+  const X = wx(px), Y = wy(py), near = (q, r) => Math.hypot(q[0] - X, q[1] - Y) < r / Math.min(cam.s, 1)
+  for (const tr of trainsNow) if (near([tr.x, tr.y], 40)) {
+    if (tr.line === 'blue') { toast(`🚇 Blue Line to ${tr.dest === "O'Hare" ? "O'Hare" : (tr.dest || 'Forest Park')} · next stop ${tr.next}${tr.live ? '' : ' (estimated)'}`); badge('blue') }
+    else { toast(`🚝 Airport Transit System${tr.stop ? ' · stopped at ' + tr.stop : ''}. Free, every few minutes, all day.`); badge('ats') }
+    return
+  }
+  if (cam.s > .5 && NEON.some(q => near(q, 45))) { toast('🌈 "The Sky\'s the Limit": Michael Hayden\'s 744-foot neon sculpture lights the walkway between Concourses B and C.'); badge('neon'); return }
+  if (cam.s > 1.2 && near(DINO, 30)) { toast('🦕 You found the Brachiosaurus! A full-size cast from the Field Museum towers over Concourse B.'); badge('dino'); return }
+  if (cam.s > .3) for (const s of socks) if (near(s, 30)) { toast(`🎐 Wind ${wxState.windDir === 'VRB' ? 'variable' : wxState.windDir + '°'} at ${wxState.windKt} kt${wxState.gust ? ', gusting ' + wxState.gust : ''}`); badge('sock'); return }
+  if (selected) deselect()
+}
+const KONAMI = ['ArrowUp', 'ArrowUp', 'ArrowDown', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ArrowLeft', 'ArrowRight', 'b', 'a']
+let kidx = 0
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT') return
+  kidx = e.key === KONAMI[kidx] ? kidx + 1 : e.key === KONAMI[0] ? 1 : 0
+  if (kidx === KONAMI.length) { kidx = 0; starMode = !starMode; toast(starMode ? '✶ ✶ ✶ ✶  Four stars for Chicago' : 'Back to regular weather'); badge('konami') }
+  if (e.key === '/') { e.preventDefault(); if (!document.body.classList.contains('searching')) $('search-toggle').click(); else searchEl.focus() }
+  if (e.key === 't' || e.key === 'T') setTV(!tv.on)
+  if (e.key === 'Escape') { if (tv.on) setTV(false); else if (page !== 'airport') { if (page === 'plane') deselect(); show('airport') } }
+  if (e.key === '+' || e.key === '=') $('zoom-in').click()
+  if (e.key === '-') $('zoom-out').click()
+})
+
+let toastTimer
+function toast(msg) { const el = $('toast'); el.textContent = msg; el.classList.add('on'); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('on'), 4200) }
+
+// clock
+let sunEv = null, sunAt = 0
+function tick() {
+  const t = now()
+  $('clock-time').textContent = fmtTime(t)
+  if (!sunEv || t - sunAt > 10 * 60e3) { sunEv = nextSunEvents(t); sunAt = t }
+  const nextIsSet = sunEv.set && (!sunEv.rise || sunEv.set < sunEv.rise)
+  $('clock-sub').textContent = `Chicago · ${nextIsSet ? 'sunset' : 'sunrise'} ${fmtTime(nextIsSet ? sunEv.set : sunEv.rise)}`
+  if (darkness(t) > .7) badge('night')
+}
+setInterval(tick, 5000)
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+;(async () => {
+  const [m, s] = await Promise.all([fetch('ord-map.json').then(r => r.json()), fetch('ord-sim.json').then(r => r.json())])
+  MAP = m; SIM = s
+  buildPaths(); placeSocks(); buildCars(); buildClouds()
+  cam.s = goal.s = fitScale * .55
+  goal.s = fitScale
+  requestAnimationFrame(frame)
+  await Promise.race([Promise.all([poll(), pollWeather()]), new Promise(r => setTimeout(r, 4000))])
+  pumpRoutes()
+  pollCTA()
+  started = true
+  if (PREVIEW) document.querySelector('.intro').textContent = 'Preview: this replays a few minutes of real O\'Hare traffic on a loop. The full site runs live, with routes, photos and weather updating as you watch.'
+  tick()
+  setTimeout(() => $('cover').classList.add('gone'), 250)
+  const h = location.hash.slice(1).toUpperCase()
+  if (h) setTimeout(() => { const p = [...planes.values()].find(p => p.flight === h || p.reg === h || p.flight === iataToIcao(h)); if (p) select(p, true) }, 800)
+  if (params.has('tv')) setTV(true)
+})()
+// handy for debugging from the console
+window.tinyord = { planes, select, show, towerLog, runwayEvents, cam, goal }

@@ -1,0 +1,14 @@
+# Render Blueprint: one free web service running the Tiny ORD server.
+services:
+  - type: web
+    name: tiny-ord
+    runtime: node
+    plan: free
+    buildCommand: "true"
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: CTA_KEY       # optional: free CTA Train Tracker key for live Blue Line positions
+        sync: false
