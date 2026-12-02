@@ -3,7 +3,7 @@
 import * as THREE from 'three'
 import { MapControls } from 'three/addons/controls/MapControls.js'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
-import { liveryTextures } from './liveries3d.js'
+import { liveryTextures, wingTexture } from './liveries3d.js'
 import { buildAircraft } from './aircraft3d.js'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 
@@ -60,7 +60,7 @@ export function create(api) {
   const detTex = new THREE.CanvasTexture(detCanvas)
   detTex.colorSpace = THREE.SRGBColorSpace; detTex.anisotropy = renderer.capabilities.getMaxAnisotropy()
   const detail = new THREE.Mesh(new THREE.PlaneGeometry(2 * DET, 2 * DET, 16, 16).rotateX(-Math.PI / 2), new THREE.MeshLambertMaterial({ map: detTex, transparent: true, depthWrite: false }))
-  detail.renderOrder = 1; detail.position.y = .05; detail.visible = false; scene.add(detail)
+  detail.renderOrder = 1; detail.receiveShadow = true; detail.position.y = .05; detail.visible = false; scene.add(detail)
   let detAt = null, detKey = '', detBusy = 0
   function paintDetail(force) {
     const t = controls.target, camD = camera.position.distanceTo(t)
@@ -348,28 +348,39 @@ export function create(api) {
   })()
   const stdCache = new Map()
   const std = (key, make) => stdCache.get(key) || stdCache.set(key, make()).get(key)
-  const paint = (map, rough = .42) => std(map.uuid, () => new THREE.MeshStandardMaterial({ map, roughness: rough, metalness: 0, envMapIntensity: .25 }))
+  // glossy airline paint: a clear coat over the livery picks up sky reflections and a crisp sun highlight
+  const glowMats = new Set()
+  const paint = (map, rough = .42, glow) => std(map.uuid, () => {
+    const m = new THREE.MeshPhysicalMaterial({ map, roughness: rough, metalness: 0, clearcoat: .7, clearcoatRoughness: .18, envMapIntensity: .55 })
+    if (glow) { m.emissiveMap = glow; m.emissive.set(0xffffff); m.emissiveIntensity = 0; glowMats.add(m) }
+    return m })
+  const gloss = (c, rough = .38) => std('g' + c + rough, () => new THREE.MeshPhysicalMaterial({ color: c, roughness: rough, metalness: .05, clearcoat: .6, clearcoatRoughness: .2, envMapIntensity: .55 }))
+  const wingMat = c => std('w' + c, () => new THREE.MeshStandardMaterial({ map: wingTexture(), color: c, roughness: .42, metalness: .35, envMapIntensity: .7 }))
+  // every mesh of one aircraft type in one livery, shared by flying planes and instanced gate planes
+  function aircraftParts(p) {
+    const g = buildAircraft(p.shape), liv = p.liv, sh = p.shape
+    const tx = liveryTextures(p.airline, liv, p.airline && api.airlineName(p.airline), g.fuseLen,
+      { bw: g.bw, noseF: g.noseF, wingS: (g.L + (g.wingZ ?? 0)) / g.fuseLen, wingC: (g.rootC || 0) / g.fuseLen, deck2: sh.feat?.deck2, hump: sh.feat?.hump, fin: g.finP })
+    const wingC = liv.wing === '#9aa3ad' || liv.wing === '#9ba3ab' ? '#c8ced4' : liv.wing
+    return { g, defs: [[g.fuse, paint(tx.fuse, .36, tx.glow)], [g.wing, wingMat(wingC)], [g.tail, paint(tx.fin, .34)],
+      [g.eng, gloss(tx.eng || liv.eng)], [g.winglets, gloss(tx.tip || liv.tail, .4)], [g.bits, gloss(tx.top || '#ffffff', .5)],
+      [g.metal, solid('#a3aab2', .26, 1.6)], [g.dark, solid('#1d2126', .8, 0)],
+      [g.intake, std('fan', () => new THREE.MeshStandardMaterial({ map: fanTex, roughness: .45, metalness: .5 }))], [g.spinners, solid('#c9ced3', .2, 1.4)],
+      [g.gear, solid('#24272b', .75, .1)], [g.gearMetal, solid('#a3aab2', .26, 1.6)], [g.gearDoors, gloss(tx.top || '#ffffff', .5)]].filter(d => d[0]) }
+  }
   const solid = (c, rough = .45, metal = .25) => std(c + rough + metal, () => new THREE.MeshStandardMaterial({ color: c, roughness: rough, metalness: metal * .5, envMapIntensity: .6 }))
   function planeMesh(p) {
     let m = meshes.get(p.hex)
     const key = (p.shape.key || p.shape.cls) + p.liv.body + p.liv.tail + (p.airline || '')
     if (m && m.userData.key === key) return m
     if (m) { scene.remove(m.userData.root) }
-    const g = buildAircraft(p.shape), liv = p.liv
-    const tx = liveryTextures(p.airline, liv, p.airline && api.airlineName(p.airline), g.fuseLen)
+    const { g, defs } = aircraftParts(p)
     const model = new THREE.Group()
-    const parts = [
-      new THREE.Mesh(g.fuse, paint(tx.fuse)),
-      new THREE.Mesh(g.wing, solid(liv.wing === '#9aa3ad' || liv.wing === '#9ba3ab' ? '#c3c9cf' : liv.wing, .5, .35)),
-      new THREE.Mesh(g.tail, paint(tx.fin, .35)),
-    ]
-    if (g.eng) parts.push(new THREE.Mesh(g.eng, solid(tx.eng || liv.eng, .35, .3)))
-    if (g.winglets) parts.push(new THREE.Mesh(g.winglets, solid(tx.tip || liv.tail, .4, .1)))
+    const gearGeos = [g.gear, g.gearMetal, g.gearDoors]
+    const parts = defs.filter(([geo]) => !gearGeos.includes(geo)).map(([geo, mat]) => new THREE.Mesh(geo, mat))
     if (g.props) { const pm = new THREE.Mesh(g.props, new THREE.MeshBasicMaterial({ color: 0x20252b, transparent: true, opacity: .35, side: THREE.DoubleSide, depthWrite: false })); model.add(pm) }
-    if (g.intake) parts.push(new THREE.Mesh(g.intake, std('fan', () => new THREE.MeshStandardMaterial({ map: fanTex, roughness: .5, metalness: .4 }))))
-    if (g.spinners) parts.push(new THREE.Mesh(g.spinners, solid('#c9ced3', .25, .8)))
     let gear = null
-    if (g.gear) { gear = new THREE.Mesh(g.gear, solid('#2b2f34', .7, .2)); parts.push(gear) }
+    if (g.gear) { gear = new THREE.Group(); for (const [geo, mat] of defs) if (gearGeos.includes(geo)) { const q = new THREE.Mesh(geo, mat); q.castShadow = q.receiveShadow = true; gear.add(q) } model.add(gear) }
     for (const q of parts) { q.castShadow = true; q.receiveShadow = true; model.add(q) }
     if (g.rotor) parts[1].material = new THREE.MeshStandardMaterial({ color: 0x333333, transparent: true, opacity: .35 })
     const lightsG = new THREE.Group()
@@ -404,10 +415,12 @@ export function create(api) {
     const key = (p.shape.key || p.shape.cls) + '|' + (p.airline || '') + p.liv.body + p.liv.tail
     let b = gateBatches.get(key)
     if (b) return b
-    const g = buildAircraft(p.shape), liv = p.liv
-    const tx = liveryTextures(p.airline, liv, p.airline && api.airlineName(p.airline), g.fuseLen)
-    const defs = [[g.fuse, paint(tx.fuse)], [g.wing, solid(liv.wing === '#9aa3ad' || liv.wing === '#9ba3ab' ? '#c3c9cf' : liv.wing, .5, .35)], [g.tail, paint(tx.fin, .35)],
-      [g.eng, solid(tx.eng || liv.eng, .35, .3)], [g.winglets, solid(tx.tip || liv.tail, .4, .1)], [g.props, propMat], [g.intake, std('fan', () => new THREE.MeshStandardMaterial({ map: fanTex, roughness: .5, metalness: .4 }))], [g.spinners, solid('#c9ced3', .25, .8)], [g.gear, solid('#2b2f34', .7, .2)]].filter(d => d[0])
+    const { g, defs: raw } = aircraftParts(p)
+    if (g.props) raw.push([g.props, propMat])
+    // parked planes never move their gear: merge parts that share a material to save draw calls
+    const byMat = new Map()
+    for (const [geo, mat] of raw) byMat.set(mat, [...(byMat.get(mat) || []), geo])
+    const defs = [...byMat].map(([mat, geos]) => [geos.length > 1 ? mergeGeometries(geos) : geos[0], mat])
     const cap = 80
     b = { cap, parts: defs.map(([geo, m]) => { const im = new THREE.InstancedMesh(geo, m, cap); im.castShadow = im.receiveShadow = true; im.count = 0; im.frustumCulled = false; scene.add(im); return im }) }
     gateBatches.set(key, b)
@@ -601,6 +614,7 @@ export function create(api) {
     hemi.intensity = .45 + (sun.elev > 2 ? .95 : 1.3) * day
     hemi.color.setRGB(.9 * day + .35 * night, .94 * day + .42 * night, day + .7 * night)
     mats.glass.emissiveIntensity = .75 * night
+    for (const m of glowMats) m.emissiveIntensity = 1.4 * night
     cab.material.emissiveIntensity = .9 * night
     for (const m of cloudMats) m.color.setRGB(1 - night * .8, 1 - night * .78, 1 - night * .72)
     under.material.color.setRGB(.89 - night * .75, .91 - night * .74, .93 - night * .7)
@@ -722,7 +736,7 @@ export function create(api) {
   }
   function zoom(f) { const off = camera.position.clone().sub(controls.target); off.multiplyScalar(1 / f); off.clampLength(controls.minDistance, controls.maxDistance); rig.target = controls.target.clone(); rig.pos = controls.target.clone().add(off) }
   return {
-    el, render, resize, project, unproject, metresPerPixel, home, zoom, controls, scene, camera,
+    el, render, resize, project, unproject, metresPerPixel, home, zoom, controls, scene, camera, renderer,
     altOf: p => Math.max(0, p.dalt * 0.3048) * ALT_K,
     setVisible(v) { el.style.display = v ? 'block' : 'none'; controls.enabled = v },
   }

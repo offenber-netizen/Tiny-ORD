@@ -8,12 +8,12 @@ const smooth = t => t * t * (3 - 2 * t)
 // ---- fuselage ----------------------------------------------------------------------------------
 // UVs: u runs around the body (0 = belly, 0.5 = crown), v runs nose (0) to tail (1), matching the livery painter.
 function fuselage(len, R, y0, feat = {}) {
-  const N = 28, rings = []
+  const N = 36, rings = []
   const noseF = Math.min(.22, (feat.nose === 'pointed' ? 2.9 : feat.nose === 'smooth' ? 2.6 : 2.3) * R / len), tailF = .3
   const noseP = feat.nose === 'pointed' ? .62 : .5, tall = feat.deck2 ? 1.36 : 1.04
   const stations = []
-  for (let i = 0; i <= 14; i++) stations.push(noseF * (1 - Math.cos(i / 14 * Math.PI / 2)))
-  for (let i = 1; i <= 10; i++) stations.push(noseF + (1 - tailF - noseF) * i / 10)
+  for (let i = 0; i <= 18; i++) stations.push(noseF * (1 - Math.cos(i / 18 * Math.PI / 2)))
+  for (let i = 1; i <= 12; i++) stations.push(noseF + (1 - tailF - noseF) * i / 12)
   for (let i = 1; i <= 14; i++) stations.push(1 - tailF + tailF * i / 14)
   for (const s of stations) {
     let r = R, yc = 0
@@ -47,7 +47,7 @@ function fuselage(len, R, y0, feat = {}) {
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
   g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
   g.setIndex(idx); g.computeVertexNormals()
-  return { geo: g, rAt: s => { const k = rings.findIndex(r => r.s >= s); return rings[Math.max(0, k)] } }
+  return { geo: g, noseF, rAt: s => { const k = rings.findIndex(r => r.s >= s); return rings[Math.max(0, k)] } }
 }
 
 // ---- lifting surfaces ---------------------------------------------------------------------------
@@ -57,9 +57,10 @@ const yt = (x, t) => 5 * t * (.2969 * Math.sqrt(x) - .126 * x - .3516 * x * x + 
 const PROFILE = [...XS.map(x => [x, 1]), ...XS.slice(0, -1).reverse().map(x => [x, -1])]
 // sections: [{ o: [x,y,z] leading edge, c: chord, t: thickness ratio, cd: chord direction, td: thickness direction }]
 function loft(sections, mirror) {
-  const P = PROFILE.length, pos = [], idx = []
+  const P = PROFILE.length, pos = [], idx = [], uv = []
   for (const s of sections) for (const [x, sg] of PROFILE) {
     const h = yt(x, s.t) * s.c * sg
+    uv.push(s.e ?? .99, sg > 0 ? .5 - .5 * x : .5 + .5 * x)
     pos.push(s.o[0] + s.cd[0] * x * s.c + s.td[0] * h, s.o[1] + s.cd[1] * x * s.c + s.td[1] * h, s.o[2] + s.cd[2] * x * s.c + s.td[2] * h)
   }
   for (let i = 0; i < sections.length - 1; i++) for (let j = 0; j < P - 1; j++) {
@@ -70,7 +71,7 @@ function loft(sections, mirror) {
   const base = (sections.length - 1) * P
   for (let j = 1; j < P - 2; j++) idx.push(base, base + j, base + j + 1)
   let g = new THREE.BufferGeometry()
-  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setIndex(idx)
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2)); g.setIndex(idx)
   if (mirror) { g.scale(-1, 1, 1); const ix = g.index.array; for (let i = 0; i < ix.length; i += 3) { const t = ix[i]; ix[i] = ix[i + 1]; ix[i + 1] = t } }
   g = g.toNonIndexed(); g.computeVertexNormals()
   return g
@@ -83,11 +84,11 @@ function wingPair({ rootX, span, y, z, rootC, tipC, sweep, dihedral, t, tip = 'n
   for (const e of stations) {
     const c = rootC + (tipC - rootC) * (e < .33 ? e / .33 * .45 : .45 + (e - .33) / .67 * .55)
     const x = rootX + (span - rootX) * e
-    half.push({ o: [x, y + dihedral * (x - rootX), z + sweep * (x - rootX)], c, t: t * (1 - e * .3), cd: [0, 0, 1], td: [0, 1, 0] })
+    half.push({ e, o: [x, y + dihedral * (x - rootX), z + sweep * (x - rootX)], c, t: t * (1 - e * .3), cd: [0, 0, 1], td: [0, 1, 0] })
   }
   if (raked) {   // raked tip: the outer panel sweeps back sharply to a narrow tip (777, 787, 767-400, A220)
     const p = half.at(-1), dx = span * .08
-    half.push({ o: [p.o[0] + dx, p.o[1] + dx * dihedral * 1.5, p.o[2] + dx * sweep * 2.6 + p.c * .35], c: p.c * .35, t: .08, cd: [0, 0, 1], td: [0, 1, 0] })
+    half.push({ e: 1, o: [p.o[0] + dx, p.o[1] + dx * dihedral * 1.5, p.o[2] + dx * sweep * 2.6 + p.c * .35], c: p.c * .35, t: .08, cd: [0, 0, 1], td: [0, 1, 0] })
   }
   const wingG = mergeGeometries([loft(half, false), loft(half, true)])
   const p = half.at(-1), parts = []
@@ -118,12 +119,24 @@ function fin({ y, z, rootC, tipC, h, sweep, t }) {
   g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
   return g
 }
-function nacelle(r, l, x, y, z) {
-  const prof = [[r * .78, 0], [r * .97, l * .05], [r, l * .2], [r * .98, l * .55], [r * .84, l * .85], [r * .62, l], [r * .3, l * 1.12], [0.01, l * 1.18]]
-  const g = new THREE.LatheGeometry(prof.map(([a, b]) => new THREE.Vector2(a, b)), 18).rotateX(Math.PI / 2).translate(x, y, z)
-  const intake = new THREE.CircleGeometry(r * .8, 24).rotateY(Math.PI).translate(x, y, z + .25)
-  const spinner = new THREE.ConeGeometry(r * .26, r * .55, 14).rotateX(-Math.PI / 2).translate(x, y, z + .25 - r * .27)
-  return { shell: g.toNonIndexed(), intake: intake.toNonIndexed(), spinner: spinner.toNonIndexed() }
+const lathe = (prof, n, x, y, z) => new THREE.LatheGeometry(prof.map(([a, b]) => new THREE.Vector2(a, b)), n).rotateX(Math.PI / 2).translate(x, y, z).toNonIndexed()
+function nacelle(r, l, x, y, z, prop) {
+  if (prop) {   // turboprop: one smooth painted nacelle
+    const prof = [[r * .5, 0], [r * .9, l * .08], [r, l * .3], [r * .9, l * .8], [r * .4, l * 1.1], [0.01, l * 1.15]]
+    const spinner = new THREE.ConeGeometry(r * .45, r * .9, 14).rotateX(-Math.PI / 2).translate(x, y, z - r * .4).toNonIndexed()
+    return { shell: lathe(prof, 20, x, y, z), spinner }
+  }
+  // fan cowl (painted): rounded lip, fattest just behind the fan, tapering to the bypass nozzle
+  const prof = [[r * .86, l * .015], [r * .95, l * .03], [r, l * .12], [r * .995, l * .35], [r * .93, l * .62], [r * .82, l * .76], [r * .79, l * .775]]
+  // core cowl, exhaust nozzle and plug (bare metal)
+  const core = [[r * .66, l * .7], [r * .62, l * .84], [r * .52, l * .94], [r * .46, l * .96], [r * .3, l * .98], [r * .15, l * 1.06], [0.01, l * 1.11]]
+  // polished intake lip: a short ring whose inner face leads into the fan
+  const lip = [[r * .8, l * .07], [r * .8, l * .02], [r * .83, l * .002], [r * .88, 0], [r * .92, l * .006], [r * .95, l * .03]]
+  // bypass duct: dark inner wall between fan cowl and core
+  const duct = [[r * .78, l * .775], [r * .75, l * .7], [r * .62, l * .7]]
+  const intake = new THREE.CircleGeometry(r * .8, 28).rotateY(Math.PI).translate(x, y, z + l * .07).toNonIndexed()
+  const spinner = new THREE.ConeGeometry(r * .24, r * .5, 16).rotateX(-Math.PI / 2).translate(x, y, z + l * .07 - r * .25).toNonIndexed()
+  return { shell: lathe(prof, 22, x, y, z), metal: [lathe(core, 16, x, y, z), lathe(lip, 22, x, y, z)], dark: [lathe(duct, 16, x, y, z)], intake, spinner }
 }
 
 // ---- assemble ----------------------------------------------------------------------------------
@@ -153,11 +166,12 @@ export function buildAircraft(sh) {
   const finH = Math.max(bw * 1.55, len * .15), tailZ = len / 2 - len * .25
   const tailY = y0 + R * .55 + (feat.tailEngine ? R * .9 : 0)        // MD-11: the fin sits on the centre engine
   const tail = fin({ y: tailY, z: tailZ, rootC: len * .2, tipC: len * .085, h: finH, sweep: .75, t: .1 })
+  out.finP = { rootC: len * .2, tipC: len * .085, h: finH, sweep: .75 }
   const tTail = mount === 'tail' || mount === 'prop'
   const hstab = wingPair({ rootX: tTail ? 0 : R * .3, span: span * .19, y: tTail ? tailY + finH * .96 : y0 + R * .2, z: tTail ? tailZ + .75 * finH + len * .02 : tailZ + len * .04,
     rootC: len * .12, tipC: len * .05, sweep: .7, dihedral: tTail ? 0 : .1, t: .1 })
   // engines
-  const shells = [], intakes = [], pylons = [], props = [], spinners = []
+  const shells = [], intakes = [], pylons = [], props = [], spinners = [], metal = [], dark = []
   const er = sh.engD ? sh.engD / 2 * 1.08 : Math.max(bw * .27, .7) * (sh.cls === 'wide' || sh.cls === 'quad' ? 1.25 : 1)
   const el = sh.engD ? sh.engD * 1.7 : Math.max(len * .1, 2.6)
   if (mount === 'wing' || mount === 'prop') {
@@ -165,17 +179,22 @@ export function buildAircraft(sh) {
     for (const e of spots) for (const s of [-1, 1]) {
       const x = s * (R * .7 + (span / 2 - R * .7) * e), zLE = wingZ + wSweep * (Math.abs(x) - R * .7)
       const ey = mount === 'prop' ? wingY : wingY - er * 1.05
-      const n = nacelle(mount === 'prop' ? er * .7 : er, mount === 'prop' ? el * 1.3 : el, x, ey, zLE - (mount === 'prop' ? el * .3 : el * .55))
-      shells.push(n.shell); spinners.push(n.spinner)
+      const n = nacelle(mount === 'prop' ? er * .7 : er, mount === 'prop' ? el * 1.3 : el, x, ey, zLE - (mount === 'prop' ? el * .3 : el * .55), mount === 'prop')
+      shells.push(n.shell); spinners.push(n.spinner); if (n.metal) metal.push(...n.metal); if (n.dark) dark.push(...n.dark)
       if (mount === 'prop') props.push(new THREE.CircleGeometry(span * .068, 28).rotateY(Math.PI).translate(x, ey, zLE - el * .3 - .25).toNonIndexed())
       else intakes.push(n.intake)
-      if (mount === 'wing') pylons.push(new THREE.BoxGeometry(er * .25, er * .9, el * .7).translate(x, wingY - er * .35, zLE - el * .05).toNonIndexed())
+      if (mount === 'wing') {   // swept, streamlined pylon from the top of the fan cowl up into the wing
+        const zF = zLE - el * .55, wy = wingY + .09 * (Math.abs(x) - R * .7)
+        const secs = [{ o: [0, ey + er * .82, zF + el * .2], c: el * .85, t: .13 }, { o: [0, wy - .05, zLE - el * .04], c: el * .4 + rootC * .3, t: .12 }]
+          .map(q => ({ ...q, cd: [0, 0, 1], td: [1, 0, 0] }))
+        pylons.push(loft(secs, false).translate(x, 0, 0), loft(secs, true).translate(x, 0, 0))
+      }
     }
-    if (feat.tailEngine) { const n = nacelle(er * .95, el * 1.1, 0, y0 + R * 1.05, tailZ - el * .2); shells.push(n.shell); intakes.push(n.intake) }
+    if (feat.tailEngine) { const n = nacelle(er * .95, el * 1.1, 0, y0 + R * 1.05, tailZ - el * .2); shells.push(n.shell); intakes.push(n.intake); metal.push(...n.metal); dark.push(...n.dark) }
   } else if (mount === 'tail') {
     for (const s of [-1, 1]) {
       const n = nacelle(er * .85, el, s * (R + er * 1.05), y0 + R * .25, len / 2 - len * .38)
-      shells.push(n.shell); intakes.push(n.intake); spinners.push(n.spinner)
+      shells.push(n.shell); intakes.push(n.intake); spinners.push(n.spinner); metal.push(...n.metal); dark.push(...n.dark)
       pylons.push(new THREE.BoxGeometry(er * 1.2, er * .3, el * .5).translate(s * (R + er * .3), y0 + R * .25, len / 2 - len * .38 + el * .5).toNonIndexed())
     }
   }
@@ -185,30 +204,57 @@ export function buildAircraft(sh) {
     const x = s * (R * .7 + (span / 2 - R * .7) * e), c = rootC + (tipC - rootC) * e, zTE = wingZ + wSweep * (Math.abs(x) - R * .7) + c
     // canoe-shaped fairing hugging the underside, sticking out just behind the trailing edge
     const dihY = wingY + .09 * (Math.abs(x) - R * .7)
-    fairings.push(new THREE.SphereGeometry(1, 10, 6).scale(c * .045, c * .06, c * .32).translate(x, dihY - c * .035, zTE - c * .12).toNonIndexed())
+    fairings.push(new THREE.SphereGeometry(1, 8, 5).scale(c * .04, c * .05, c * .3).translate(x, dihY - c * .07, zTE - c * .16).toNonIndexed())
   }
   if (mount === 'wing' || mount === 'tail') fairings.push(new THREE.SphereGeometry(1, 16, 8).scale(R * .92, R * .45, rootC * .75).translate(0, y0 - R * .72, wingZ + rootC * .45).toNonIndexed())
   const apu = new THREE.CylinderGeometry(R * .09, R * .09, R * .4, 10).rotateX(Math.PI / 2).translate(0, y0 + R * .55, len / 2 - R * .1).toNonIndexed()
   intakes.push(apu)
   // landing gear: nose leg and main bogies
-  const gear = []
-  const wheel = (x, z, r) => gear.push(new THREE.CylinderGeometry(r, r, r * .9, 10).rotateZ(Math.PI / 2).translate(x, r, z).toNonIndexed())
-  const leg = (x, z, h) => gear.push(new THREE.CylinderGeometry(.12, .12, h, 6).translate(x, h / 2 + .3, z).toNonIndexed())
+  const gear = [], paintBits = [], gearM = [], gearD = []
   const wr = Math.max(.45, bw * .13)
-  leg(0, -len * .38, y0 - R); wheel(-.3, -len * .38, wr * .7); wheel(.3, -len * .38, wr * .7)
+  const wheel = (x, z, r) => {
+    gear.push(new THREE.TorusGeometry(r * .72, r * .28, 6, 12).rotateY(Math.PI / 2).translate(x, r, z).toNonIndexed())
+    const o = x > 0 ? 1 : -1   // hub on the outboard face
+    gearM.push(new THREE.CylinderGeometry(r * .5, r * .5, r * .5, 8, 1, true).rotateZ(Math.PI / 2).translate(x + o * r * .02, r, z).toNonIndexed())
+  }
+  const leg = (x, z, h, k = 1) => {
+    const rr = .1 + wr * .1 * k
+    gear.push(new THREE.CylinderGeometry(rr * 1.3, rr * 1.3, h * .55, 8).translate(x, h * .72 + .3, z).toNonIndexed())     // upper strut
+    gearM.push(new THREE.CylinderGeometry(rr, rr, h * .5, 10).translate(x, h * .3 + .3, z).toNonIndexed())              // chrome oleo
+    gear.push(new THREE.BoxGeometry(rr * .6, h * .22, rr * 2.4).translate(x, h * .35 + .3, z + rr * 1.6).toNonIndexed()) // torque link
+  }
+  const door = (x, z, h, w, s) => gearD.push(new THREE.BoxGeometry(.05, h, w).translate(x + s * .02, y0 - R * .82 - h / 2 + .2, z).toNonIndexed())
+  leg(0, -len * .38, y0 - R, .7); wheel(-.32, -len * .38, wr * .7); wheel(.32, -len * .38, wr * .7)
+  door(-.55, -len * .38 + .2, R * .5, wr * 2.6, -1); door(.55, -len * .38 + .2, R * .5, wr * 2.6, 1)
   const bogie = feat.bogie || 2, legs = eng === 4 ? [1.05, .45] : [1.05]
   for (const s of [-1, 1]) for (const lx of legs) {
     const x = s * R * (mount === 'wing' ? lx : .9), z0 = wingZ + rootC * (lx < 1 ? .75 : .55)
     leg(x, z0, wingY - .3)
+    door(x + s * wr * 1.1, z0, (wingY - .3) * .55, wr * 2.2, s)
     const rows = bogie === 6 ? [-1.5, 0, 1.5] : bogie === 4 ? [-.75, .75] : [0]
     for (const dz of rows) { wheel(x - .45, z0 + dz * wr * 1.1, wr); wheel(x + .45, z0 + dz * wr * 1.1, wr) }
   }
+  // blade antennas on the crown and belly, pitot probes under the cockpit
+  for (const [z, top] of [[-len * .2, 1], [len * .05, 1], [-len * .12, 0], [len * .18, 0]])
+    paintBits.push(new THREE.BoxGeometry(.06, .42, .3).translate(0, y0 + (top ? R * 1.04 + .18 : -R * .98 - .18), z).toNonIndexed())
+  const nz = -len / 2 + f.noseF * len * .55
+  for (const sd of [-1, 1]) metal.push(new THREE.CylinderGeometry(.025, .025, .35, 5).rotateX(Math.PI / 2).translate(sd * R * .62, y0 - R * .18, nz).toNonIndexed())
   Object.assign(out, {
-    fuse: f.geo, wing: mergeGeometries([wing, hstab, ...pylons, ...fairings].map(g => { g = g.index ? g.toNonIndexed() : g; g.deleteAttribute('uv'); return g })), tail,
+    noseF: f.noseF, bwR: R,
+    metal: metal.length ? mergeGeometries(metal.map(g => { g.deleteAttribute('uv'); return g })) : null,
+    dark: dark.length ? mergeGeometries(dark.map(g => { g.deleteAttribute('uv'); return g })) : null,
+    gearMetal: mergeGeometries(gearM.map(g => { g.deleteAttribute('uv'); return g })),
+    gearDoors: mergeGeometries(gearD.map(g => { g.deleteAttribute('uv'); return g })),
+    bits: paintBits.length ? mergeGeometries(paintBits.map(g => { g.deleteAttribute('uv'); return g })) : null,
+    fuse: f.geo, wing: mergeGeometries([wing, hstab, ...pylons, ...fairings].map((g, i) => {
+      g = g.index ? g.toNonIndexed() : g
+      if (i > 1) { const n = g.attributes.position.count; g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(n * 2).map((_, k) => k % 2 ? .3 : .985), 2)) }
+      for (const k of Object.keys(g.attributes)) if (!['position', 'normal', 'uv'].includes(k)) g.deleteAttribute(k)
+      return g })), tail,
     eng: shells.length ? mergeGeometries(shells) : null, intake: intakes.length ? mergeGeometries(intakes) : null,
-    spinners: spinners.length ? mergeGeometries(spinners.map(g => { g.deleteAttribute('uv'); return g })) : null, props: props.length ? mergeGeometries(props) : null, winglets: wing.winglets || null, gear: mergeGeometries(gear), fuseLen: len, wingY, wingZ, wSweep, rootC, finH,
+    spinners: spinners.length ? mergeGeometries(spinners.map(g => { g.deleteAttribute('uv'); return g })) : null, props: props.length ? mergeGeometries(props) : null, winglets: wing.winglets || null, gear: mergeGeometries(gear.map(g => { g.deleteAttribute('uv'); return g })), fuseLen: len, wingY, wingZ, wSweep, rootC, finH,
     tipL: wing.tipPoint,
   })
-  cache.set(sh.cls, out)
+  cache.set(key, out)
   return out
 }

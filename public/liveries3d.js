@@ -5,7 +5,7 @@
 // h = -cos(2πu) is height on the body: -1 belly, 0 window line, 1 crown.
 import * as THREE from 'three'
 
-const W = 512, H = 1024, T = 512
+const W = 512, H = 2048, T = 512
 const hex = c => [parseInt(c.slice(1, 3), 16), parseInt(c.slice(3, 5), 16), parseInt(c.slice(5, 7), 16)]
 const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 const smooth = (e0, e1, x) => { const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t) }
@@ -157,8 +157,10 @@ const TAILS = {
 }
 
 const cache = new Map()
-export function liveryTextures(key, liv, name, fuseLenM) {
-  const id = (key || 'x') + liv.body + liv.tail + Math.round(fuseLenM / 6)
+// o: { bw body width m, noseF nose fraction, wingS wing-root leading edge (fraction from the nose), wingC root chord fraction, deck2, hump }
+export function liveryTextures(key, liv, name, fuseLenM, o = {}) {
+  const bw = o.bw || 3.9, noseF = o.noseF || .11, L = fuseLenM
+  const id = [key || 'x', liv.body, liv.tail, Math.round(L), bw.toFixed(1), o.deck2 ? 'd' : '', o.hump || '', o.fin ? o.fin.h.toFixed(1) : ''].join('|')
   if (cache.has(id)) return cache.get(id)
   const s = schemeFor(key, liv, name)
 
@@ -170,30 +172,88 @@ export function liveryTextures(key, liv, name, fuseLenM) {
     const v = 1 - (y + .5) / H
     for (let x = 0; x < W; x++) {
       const h = -Math.cos(2 * Math.PI * (x + .5) / W), col = rgb(s.body(h, v))
-      // gentle panel-light shading: slightly darker towards the belly
-      const k = .9 + .1 * (h + 1) / 2, i = (y * W + x) * 4
+      // soft ambient falloff towards the belly, plus faint exhaust/grime streaks under the rear fuselage
+      let k = .86 + .14 * Math.sqrt((h + 1) / 2)
+      if (h < -.55 && v > .45) k *= 1 - .05 * smooth(.45, .8, v) * smooth(-.55, -.9, h)
+      const i = (y * W + x) * 4
       d[i] = col[0] * k; d[i + 1] = col[1] * k; d[i + 2] = col[2] * k; d[i + 3] = 255
     }
   }
   g.putImageData(img, 0, 0)
   const uAt = h => Math.acos(-h) / (2 * Math.PI)                // right side; the left side is 1 - u
-  const yAt = v => (1 - v) * H, pxPerM = H / fuseLenM
+  const yAt = v => (1 - v) * H
+  const pxV = H / L, pxU = W / (Math.PI * bw * 1.04)            // pixels per metre along and around the body
   const sides = u => [u * W, (1 - u) * W]
-  // cabin windows
-  const win = uAt(.3), step = Math.max(6, .53 * pxPerM)
-  g.fillStyle = 'rgba(22,30,42,.95)'
-  for (const x of sides(win)) for (let y = yAt(.86); y > yAt(.12); y -= step) {
-    const v = 1 - y / H
-    if (Math.abs(v - .44) < .025 || Math.abs(v - .2) < .015) continue
-    g.beginPath(); g.roundRect(x - 3.2, y - step * .28, 6.4, Math.max(3, step * .5), 2.5); g.fill()
+  const vM = m => m / L                                         // metres from the nose -> v
+  const wide = bw > 4.6, regional = L < 34 && !wide
+
+  // panel seams: circumferential joints and two longitudinal lap joints, barely there
+  g.strokeStyle = 'rgba(0,0,0,.07)'; g.lineWidth = 1
+  for (let m = noseF * L + 1.2; m < L * .93; m += wide ? 3.2 : 2.6) { g.beginPath(); g.moveTo(0, yAt(vM(m))); g.lineTo(W, yAt(vM(m))); g.stroke() }
+  for (const h of [.62, -.38, -.8]) for (const x of sides(uAt(h))) { g.beginPath(); g.moveTo(x, yAt(noseF * .9)); g.lineTo(x, yAt(.94)); g.stroke() }
+
+  // ---- door plan (metres from the nose) ----
+  const cockpitEnd = noseF * L, wingS = (o.wingS ?? .42) * L, wingE = wingS + (o.wingC ?? .12) * L * .8
+  const d1 = cockpitEnd + (wide ? 1.1 : .75), rear = L * (wide ? .8 : .785)
+  const doors = [d1, rear], exits = []
+  if (wide) { doors.push((d1 + wingS) / 2 + 1, wingE + 1.2); if (L > 62) doors.push((wingE + rear) / 2 + 2) }
+  else if (L > 42) { doors.push(wingS - 2.2, wingE + 1.2) }
+  else if (!regional) exits.push(wingS + .6, ...(L > 36 ? [wingS + 1.45] : []))
+  const dW = wide ? 1.07 : .86, dH = wide ? 1.93 : 1.85
+  const winH = .22, uWin = uAt(winH)
+
+  // ---- cabin windows ----
+  const pitch = wide ? .53 : .508, wl = wide ? .28 : .25, wh = wide ? .44 : .35
+  const clear = m => doors.every(dm => Math.abs(m - dm) > dW / 2 + .32)
+  const lit = []
+  const winRow = (u, m0, m1, scale = 1) => {
+    for (let m = m0; m < m1; m += pitch) {
+      if (!clear(m)) continue
+      const ww = wh * pxU * scale, hh = wl * pxV * scale
+      for (const x of sides(u)) {
+        const y = yAt(vM(m))
+        const gr = g.createLinearGradient(x - ww / 2, 0, x + ww / 2, 0)
+        gr.addColorStop(0, '#26313d'); gr.addColorStop(.5, '#0f151c'); gr.addColorStop(1, '#2a3642')
+        g.fillStyle = 'rgba(0,0,0,.18)'; g.beginPath(); g.roundRect(x - ww / 2 - 1.2, y - hh / 2 - 1.2, ww + 2.4, hh + 2.4, Math.min(ww, hh) * .5); g.fill()
+        g.fillStyle = gr; g.beginPath(); g.roundRect(x - ww / 2, y - hh / 2, ww, hh, Math.min(ww, hh) * .45); g.fill()
+        lit.push([x, y, ww, hh])
+      }
+    }
   }
-  // cockpit windows wrap the upper nose
-  g.fillStyle = 'rgba(20,28,38,.96)'
-  for (const x of sides(uAt(.38))) { g.beginPath(); g.moveTo(x - 10, yAt(.03)); g.lineTo(x + 10, yAt(.028)); g.lineTo(x + 8, yAt(.055)); g.lineTo(x - 9, yAt(.052)); g.closePath(); g.fill() }
-  g.fillRect(W * .44, yAt(.026), W * .12, yAt(.02) - yAt(.026))
-  // doors
-  g.strokeStyle = 'rgba(80,90,100,.6)'; g.lineWidth = 1.4
-  for (const x of sides(win)) for (const v of [.075, .44, .86]) g.strokeRect(x - 6, yAt(v) - 1.9 * pxPerM / 2, 12, 1.9 * pxPerM)
+  winRow(uWin, d1 + dW / 2 + .5, rear - dW / 2 - .3)
+  if (o.deck2) winRow(uAt(.8), d1 + 1, rear - 2)
+  if (o.hump) winRow(uAt(.74), cockpitEnd + 1.2, o.hump * L - 1.2, .95)
+
+  // ---- doors: thin seam, rounded corners, a porthole and a handle ----
+  const doorAt = (m, w, h, u, porthole = true) => {
+    for (const x of sides(u)) {
+      const y = yAt(vM(m)), ww = h * pxU, hh = w * pxV
+      g.strokeStyle = 'rgba(30,36,44,.55)'; g.lineWidth = 1.6
+      g.beginPath(); g.roundRect(x - ww / 2, y - hh / 2, ww, hh, Math.min(ww, hh) * .22); g.stroke()
+      g.strokeStyle = 'rgba(255,255,255,.25)'; g.lineWidth = 1
+      g.beginPath(); g.roundRect(x - ww / 2 + 1.5, y - hh / 2 + 1.5, ww - 3, hh - 3, Math.min(ww, hh) * .2); g.stroke()
+      if (porthole) { g.fillStyle = '#16202a'; g.beginPath(); g.ellipse(x + (uWin * W - u * W) * (x < W / 2 ? 1 : -1), y, .14 * pxU, .1 * pxV, 0, 0, 7); g.fill() }
+      g.fillStyle = 'rgba(40,46,54,.6)'; g.fillRect(x - ww * .12, y + hh * .18 * (x < W / 2 ? 1 : -1) - 1, ww * .24, 2.2)
+    }
+  }
+  for (const m of doors) doorAt(m, dW, dH, uAt(.12))
+  for (const m of exits) doorAt(m, .52, .98, uWin, false)
+  // cargo doors on the right side of the lower lobe
+  const cargo = wide ? [[d1 + 4, 2.7, 1.75], [wingE + 3.2, 2.7, 1.75]] : regional ? [[rear - 2.6, .9, .85]] : [[d1 + 3.4, 1.25, 1.2], [wingE + 2, 1.25, 1.2]]
+  for (const [m, w, h] of cargo) { const x = uAt(-.55) * W, y = yAt(vM(m)), ww = h * pxU, hh = w * pxV
+    g.strokeStyle = 'rgba(30,36,44,.45)'; g.lineWidth = 1.4; g.beginPath(); g.roundRect(x - ww / 2, y - hh / 2, ww, hh, 4); g.stroke() }
+
+  // ---- flight-deck windows: two windscreens either side of a centre post, then the side windows ----
+  const kV = k => noseF * k
+  const pane = (pts) => { for (const mir of [false, true]) {
+    g.beginPath(); pts.forEach(([u, k], i) => { const x = (mir ? 1 - u : u) * W, y = yAt(kV(k)); i ? g.lineTo(x, y) : g.moveTo(x, y) }); g.closePath()
+    const gr = g.createLinearGradient(0, yAt(kV(pts[0][1])), 0, yAt(kV(pts[2][1]))); gr.addColorStop(0, '#2b3a4a'); gr.addColorStop(1, '#0c1117')
+    g.fillStyle = gr; g.fill(); g.strokeStyle = 'rgba(0,0,0,.55)'; g.lineWidth = 1.2; g.stroke() } }
+  pane([[.492, .5], [.428, .55], [.422, .7], [.492, .66]])          // windscreen
+  pane([[.418, .56], [.372, .63], [.368, .79], [.414, .72]])        // first side window
+  pane([[.364, .65], [.338, .7], [.335, .86], [.36, .81]])          // second side window
+  // a lighter radome cap on carriers that paint it
+  if (s.radome) { g.fillStyle = s.radome; g.fillRect(0, yAt(kV(.16)), W, H - yAt(kV(.16))) }
   // titles: upright on both sides
   if (s.title) {
     const span = .34, size = Math.min(W * .1, (span * H) / Math.max(4, s.title.length) * (1.25 - (s.spacing || 0)))
@@ -211,14 +271,71 @@ export function liveryTextures(key, liv, name, fuseLenM) {
     g.save(); g.translate(u * W, yAt(.1)); g.rotate(rot); g.scale(-1, -1); LOGOS[s.logo](g, W * .045); g.restore()
   }
   const fuse = new THREE.CanvasTexture(c); fuse.colorSpace = THREE.SRGBColorSpace; fuse.anisotropy = 8
+  // night: warm cabin light through the windows (a quarter-size emissive map)
+  const gc = document.createElement('canvas'); gc.width = W / 4; gc.height = H / 4
+  const gg = gc.getContext('2d'); gg.fillStyle = '#000'; gg.fillRect(0, 0, gc.width, gc.height); gg.fillStyle = '#ffd9a0'
+  for (const [x, y, ww, hh] of lit) gg.fillRect((x - ww * .4) / 4, (y - hh * .4) / 4, ww * .8 / 4, hh * .8 / 4)
+  const glow = new THREE.CanvasTexture(gc); glow.colorSpace = THREE.SRGBColorSpace
 
   // ---- tail ----
   const tc = document.createElement('canvas'); tc.width = tc.height = T
   const t = tc.getContext('2d');
   (TAILS[s.tail] || TAILS.bandTail)(t, liv)
+  if (o.fin) {   // rudder hinge line and its trim-tab break, following the fin's sweep and taper
+    const { rootC, tipC, h, sweep } = o.fin, zMax = Math.max(rootC, sweep * h + tipC)
+    const at = (f, e) => [(sweep * h * e + (rootC + (tipC - rootC) * e) * f) / zMax * T, (1 - e) * T]
+    t.strokeStyle = 'rgba(0,0,0,.28)'; t.lineWidth = 2.5
+    t.beginPath(); t.moveTo(...at(.7, .03)); t.lineTo(...at(.7, .97)); t.stroke()
+    t.beginPath(); t.moveTo(...at(.7, .5)); t.lineTo(...at(1, .5)); t.stroke()
+  }
   const tail = new THREE.CanvasTexture(tc); tail.colorSpace = THREE.SRGBColorSpace; tail.anisotropy = 8
 
-  const out = { fuse, fin: tail, top: '#ffffff', eng: s.eng, tip: s.tip }
+  const out = { fuse, glow, fin: tail, top: '#ffffff', eng: s.eng, tip: s.tip }
   cache.set(id, out)
   return out
+}
+
+// Wing and stabiliser skin, greyscale (tinted by the wing colour). u = span fraction root→tip;
+// v = .5 at the leading edge, running to 0 at the trailing edge on top and to 1 underneath.
+let wingTex = null
+export function wingTexture() {
+  if (wingTex) return wingTex
+  const S = 1024, c = document.createElement('canvas'); c.width = c.height = S
+  const g = c.getContext('2d')
+  const X = e => e * S, Y = v => (1 - v) * S                       // canvas y is flipped against uv v
+  const top = x => Y(.5 - .5 * x), bot = x => Y(.5 + .5 * x)       // chord fraction x → canvas y
+  g.fillStyle = '#f1f3f5'; g.fillRect(0, Y(.5), S, S / 2)             // upper skin
+  g.fillStyle = '#d9dde1'; g.fillRect(0, 0, S, Y(.5))                 // lower skin
+  const rect = (e0, e1, y0, y1, fill, stroke = 'rgba(40,46,54,.45)') => {
+    if (fill) { g.fillStyle = fill; g.fillRect(X(e0), Math.min(y0, y1), X(e1) - X(e0), Math.abs(y1 - y0)) }
+    g.strokeStyle = stroke; g.lineWidth = 2; g.strokeRect(X(e0), Math.min(y0, y1), X(e1) - X(e0), Math.abs(y1 - y0))
+  }
+  for (const [f, k] of [[top, 1], [bot, 0]]) {
+    // leading-edge slats: bare-metal sheen, split into segments
+    const segs = [0, .12, .3, .48, .66, .84, .97]
+    for (let i = 0; i < segs.length - 1; i++) rect(segs[i] + .004, segs[i + 1], f(0), f(.12), k ? '#dfe3e7' : '#cfd4d9', 'rgba(40,46,54,.35)')
+    // trailing edge: inboard flap, outboard flap, aileron
+    rect(.03, .3, f(.76), f(1), k ? '#e6e9ec' : '#cdd2d7'); rect(.3, .72, f(.78), f(1), k ? '#e6e9ec' : '#cdd2d7'); rect(.74, .95, f(.8), f(1), k ? '#e3e6ea' : '#cbd0d5')
+    // tabs and hinge lines
+    for (const e of [.17, .5, .62, .85]) { g.strokeStyle = 'rgba(40,46,54,.3)'; g.beginPath(); g.moveTo(X(e), f(.76)); g.lineTo(X(e), f(1)); g.stroke() }
+    if (k) {
+      // spoiler panels ahead of the flaps
+      for (let e = .1; e < .7; e += .1) rect(e + .006, e + .1, f(.64), f(.76), '#e9ecef', 'rgba(40,46,54,.38)')
+      // fuel access panels along the wing box and the no-step walkway near the root
+      g.strokeStyle = 'rgba(40,46,54,.22)'; g.lineWidth = 1.5
+      for (let e = .08; e < .9; e += .085) { g.beginPath(); g.ellipse(X(e), f(.42), 6, 9, 0, 0, 7); g.stroke() }
+      g.strokeStyle = 'rgba(20,24,28,.5)'; g.lineWidth = 2.5
+      g.strokeRect(X(.02), f(.58), X(.2), f(.22) - f(.58))
+      g.fillStyle = 'rgba(20,24,28,.18)'; g.fillRect(X(.02), Math.min(f(.22), f(.58)), X(.2), Math.abs(f(.58) - f(.22)))
+    } else {
+      // flap-track canoe seams on the underside
+      g.strokeStyle = 'rgba(40,46,54,.25)'; g.lineWidth = 2
+      for (const e of [.22, .45, .68]) { g.beginPath(); g.moveTo(X(e), f(.5)); g.lineTo(X(e), f(1)); g.stroke() }
+    }
+    // spanwise stringer seams
+    g.strokeStyle = 'rgba(40,46,54,.08)'; g.lineWidth = 1
+    for (const x of [.22, .35, .5]) { g.beginPath(); g.moveTo(0, f(x)); g.lineTo(S, f(x)); g.stroke() }
+  }
+  wingTex = new THREE.CanvasTexture(c); wingTex.colorSpace = THREE.SRGBColorSpace; wingTex.anisotropy = 8
+  return wingTex
 }
