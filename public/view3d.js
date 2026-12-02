@@ -353,6 +353,73 @@ export function create(api) {
     if (selRing.visible) { selRing.position.set(selected.dx, .5, -selected.dy); selRing.scale.setScalar(selected.shape.len * .8) }
   }
 
+  // ---------- ramp vehicles and ground crew (all instanced) ----------
+  const RC = 700
+  const rampMat = c => new THREE.MeshStandardMaterial({ color: c, roughness: .6, metalness: .1 })
+  const box = (w, h, d, y = h / 2) => new THREE.BoxGeometry(w, h, d).translate(0, y, 0)
+  const RAMP = {
+    tugBody: [box(2.6, 1.1, 5.6, .75), rampMat('#f2c230')], tugCab: [box(1.6, 1.1, 1.6, 1.85).translate(0, 0, 1.6), rampMat('#2e343a')],
+    loaderBase: [box(2.0, .9, 6.5, .6), rampMat('#e9ebed')], belt: [box(1.1, .25, 7.5).rotateX(-.33).translate(0, 2.2, -.3), rampMat('#3a3f45')],
+    tractor: [box(1.5, 1.3, 2.6, .8), rampMat('#d23b2e')], cart: [box(1.6, 1.3, 3.0, 1.0), rampMat('#7b8a99')], cartTop: [box(1.7, .1, 3.1, 1.75), rampMat('#2f6db3')],
+    fuelCab: [box(2.4, 2.4, 2.4, 1.6), rampMat('#e8e8e8')], tank: [new THREE.CylinderGeometry(1.2, 1.2, 7, 14).rotateX(Math.PI / 2).translate(0, 1.9, -4.8), rampMat('#cfd3d7')],
+    cateringBase: [box(2.4, 1.2, 7, .9), rampMat('#3c4148')], cateringBox: [box(2.5, 2.6, 5, 1.3).translate(0, 0, -.6), rampMat('#f4f4f4')],
+    cone: [new THREE.ConeGeometry(.22, .7, 8).translate(0, .35, 0), rampMat('#ff6a13')],
+    person: [new THREE.CylinderGeometry(.22, .2, 1.2, 6).translate(0, .6, 0), rampMat('#2b313a')], vest: [new THREE.CylinderGeometry(.25, .25, .55, 6).translate(0, 1.1, 0), rampMat('#d7ff2b')],
+    head: [new THREE.SphereGeometry(.15, 8, 6).translate(0, 1.55, 0), rampMat('#e7c6a4')],
+  }
+  const ramp = {}
+  for (const [k, [geo, m]] of Object.entries(RAMP)) { const im = new THREE.InstancedMesh(geo, m, RC); im.count = 0; im.castShadow = true; im.frustumCulled = false; scene.add(im); ramp[k] = im }
+  const beacons = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ color: 0xffa400, size: 4, map: glowTex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }))
+  beacons.frustumCulled = false; scene.add(beacons)
+  const rq = new THREE.Quaternion(), rp = new THREE.Vector3(), rs = new THREE.Vector3(1, 1, 1), rm = new THREE.Matrix4(), rY = new THREE.Vector3(0, 1, 0)
+  const hsh = (s, k) => { let h = 2166136261 ^ k; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); return ((h >>> 0) % 1000) / 1000 }
+  function drawCrews(list, t, night, camD) {
+    const n = {}, put = (k, x, y, hdg, yOff = 0, sy = 1) => {
+      const i = n[k] || 0; if (i >= RC) return; n[k] = i + 1
+      rq.setFromAxisAngle(rY, -hdg * Math.PI / 180); rp.set(x, yOff, -y); rs.set(1, sy, 1); rm.compose(rp, rq, rs); ramp[k].setMatrixAt(i, rm)
+    }
+    const lights = []
+    if (camD < 3500) for (const p of list) {
+      const a = p.dh * Math.PI / 180, fx = Math.sin(a), fy = Math.cos(a), rx = Math.cos(a), ry = -Math.sin(a)
+      const L = p.shape.len / 2, bw = p.shape.body, S = p.shape.span / 2, big = p.shape.len > 25, id = p.hex
+      const at = (f, r) => [p.dx + fx * f + rx * r, p.dy + fy * f + ry * r]
+      const H = p.dh
+      // pushback tug, nose to nose with the aircraft (always there during a pushback)
+      if (p.pushing || hsh(id, 1) < .4) {
+        const tow = p.pushing && !p.pushMoving ? Math.min(30, ((t - p.push.t0) / 1000 - 195) * 1.5) : 0   // tug drives off once done
+        const [x, y] = at(L + 3.4 + tow, tow * .3); put('tugBody', x, y, H + 180); put('tugCab', x, y, H + 180); lights.push([x, y, 2.6])
+      }
+      if (p.pushing) continue                                 // everyone else is clear of a departing aircraft
+      // cones at the nose and wingtips
+      if (hsh(id, 2) < .85) for (const [f, r] of [[L + 1.2, 0], [-L * .15, S + 1.2], [-L * .15, -S - 1.2]]) { const [x, y] = at(f, r); put('cone', x, y, H) }
+      if (!big) continue
+      // belt loader at the forward hold (right side) with a baggage train lined up behind it
+      if (hsh(id, 3) < .7) {
+        const [x, y] = at(L * .42, bw / 2 + 3.4); put('loaderBase', x, y, H - 90); put('belt', x, y, H - 90); lights.push([x, y, 1.6])
+        const [tx, ty] = at(L * .42 + 2, bw / 2 + 9); put('tractor', tx, ty, H + 180)
+        for (let c = 1; c <= 3; c++) { const [cx, cy] = at(L * .42 + 2 - c * 3.6, bw / 2 + 9); put('cart', cx, cy, H + 180); put('cartTop', cx, cy, H + 180) }
+        for (let k = 0; k < 2; k++) { const [px, py] = at(L * .42 + .6 + k * 1.3, bw / 2 + 1.6 + Math.sin(t / 700 + k + id.length) * .25); put('person', px, py, H); put('vest', px, py, H); put('head', px, py, H) }
+      }
+      // fuel truck under the right wing
+      if (hsh(id, 4) < .35) { const [x, y] = at(-L * .02, S * .42), hh = H; put('fuelCab', x, y, hh); put('tank', x, y, hh); lights.push([x, y, 3]) }
+      // catering truck raised to the rear right door
+      if (hsh(id, 5) < .3) {
+        const [x, y] = at(-L * .72, bw / 2 + 4.2), lift = Math.max(0, p.shape.body * .9 + 1.2 - 2.6)
+        put('cateringBase', x, y, H - 90); put('cateringBox', x, y, H - 90, lift)
+      }
+      // wing walker / marshaller at the nose
+      if (hsh(id, 6) < .6) { const [px, py] = at(L + 6, -2.5); put('person', px, py, H + 180); put('vest', px, py, H + 180); put('head', px, py, H + 180) }
+    }
+    for (const [k, im] of Object.entries(ramp)) { im.count = n[k] || 0; im.instanceMatrix.needsUpdate = true }
+    // amber beacons flash at night
+    const on = night > .2 && Math.floor(t / 450) % 2
+    beacons.visible = !!on && lights.length > 0
+    if (beacons.visible) {
+      beacons.geometry.setAttribute('position', new THREE.Float32BufferAttribute(lights.flatMap(([x, y, h]) => [x, h, -y]), 3))
+      beacons.material.size = clamp(camD / 120, 3, 14)
+    }
+  }
+
   // ---------- trains & road traffic (instanced boxes) ----------
   const blueCars = new THREE.InstancedMesh(new THREE.BoxGeometry(3.1, 3.6, 14.6).translate(0, 1.8, 0), mat(0xd9dee3, .05), 120)
   const atsCars = new THREE.InstancedMesh(new THREE.BoxGeometry(2.8, 3.2, 12).translate(0, 1.6, 0), mat(0xf4f5f6, .05), 40)
@@ -505,6 +572,7 @@ export function create(api) {
     const seen = new Set(), tanF = 2 * Math.tan(camera.fov * Math.PI / 360) / H()
     const shK = sun.elev > 2 ? 1 / Math.tan(Math.max(sun.elev, 12) * Math.PI / 180) : 0
     drawGatePlanes(planes.filter(p => p.scenery), selected)
+    drawCrews(planes.filter(p => p.ground && (p.scenery || p.gs < 2)), t, night, camD)
     for (const p of planes) {
       if (p.scenery) continue
       seen.add(p.hex)

@@ -1093,6 +1093,7 @@ function frame(tp) {
   cam.s = Math.exp(lerp(Math.log(cam.s), Math.log(goal.s), 1 - Math.exp(-dt * 10)))
   const sky = params.get('sky'), night = sky === 'night' ? 1 : sky === 'dusk' ? .55 : sky === 'day' ? 0 : darkness(t)
   for (const p of planes.values()) advance(p, dt, t)
+  updatePushes(t)
 
   if (mode3d && v3) {
     zs = 1 / v3.metresPerPixel(W / 2, H / 2)
@@ -1804,9 +1805,37 @@ function bridges(t, occupants) {
   }
   return bridgeList
 }
+// ---- pushback: straight back off the stand, swing 90° onto the taxilane, tug unhooks ----
+const PUSH_BACK = 100, PUSH_TURN = 95, PUSH_DONE = 260     // seconds
+const ease = k => k * k * (3 - 2 * k)
+function pushPose(pu, t) {
+  const e = (t - pu.t0) / 1000
+  const a0 = pu.hdg * Math.PI / 180, f = [Math.sin(a0), Math.cos(a0)]
+  if (e <= 0) return { x: pu.base[0], y: pu.base[1], h: pu.hdg, e, moving: false }
+  const back = 52 * ease(Math.min(1, e / PUSH_BACK))
+  let x = pu.base[0] - f[0] * back, y = pu.base[1] - f[1] * back, h = pu.hdg
+  if (e > PUSH_BACK) {
+    // tail swings round a 30 m radius while the plane keeps rolling backwards
+    const k = ease(Math.min(1, (e - PUSH_BACK) / PUSH_TURN)), ang = k * Math.PI / 2 * pu.side, rad = 30
+    const r = [Math.cos(a0) * pu.side, -Math.sin(a0) * pu.side]          // side the tail swings towards
+    const c = [x + r[0] * rad, y + r[1] * rad]                            // turn centre
+    const v = [-r[0] * rad, -r[1] * rad], ca = Math.cos(ang), sa = Math.sin(ang)   // rotating this way keeps it rolling backwards
+    x = c[0] + v[0] * ca - v[1] * sa; y = c[1] + v[0] * sa + v[1] * ca
+    h = (pu.hdg - ang * 180 / Math.PI + 360) % 360
+  }
+  return { x, y, h, e, moving: e < PUSH_BACK + PUSH_TURN }
+}
+function updatePushes(t) {
+  for (const p of gateCache.list) if (p.push) {
+    const q = pushPose(p.push, t)
+    p.dx = q.x; p.dy = q.y; p.dh = q.h
+    p.pushing = q.e > 0; p.pushMoving = q.moving
+    p.phaseText = q.e > 0 ? (q.moving ? `Pushing back from gate ${p.gate}` : `Pushed back, starting engines`) : p.phaseText
+  }
+}
 function gateOccupants(t) {
   const m = new Map()
-  for (const p of gatePlanes(t)) if (p.gateIdx >= 0) m.set(p.gateIdx, p)
+  for (const p of gatePlanes(t)) if (p.gateIdx >= 0 && !p.pushing) m.set(p.gateIdx, p)
   for (const p of planes.values()) if (p.ground && p.gs < 2) for (const g of gates) {
     if (!g.bridge) continue
     const a = g.hdg * Math.PI / 180
@@ -1855,11 +1884,16 @@ function gatePlanes_(t) {
       const mix = GATE_MIX[g.group].filter(m => m[0] === icao || (PARENTS[m[0]] || []).includes(f.al)).filter(([, ty]) => g.L > 62 || !WIDE.has(shapeOf(ty).cls))
       const ty = mix.length ? mix[Math.floor(hash(g.i, f.id) * mix.length)][1] : g.L > 70 && g.group === 'M' ? 'B789' : 'B738'
       const shape = shapeOf(ty), [x, y] = gateSpot(g, shape)
+      // departure time reached: the plane pushes back, then leaves the gate
+      const pushT = gf.dep && !gf.arr ? flightTime(gf.dep) : null
+      if (pushT && t - pushT > PUSH_DONE) continue
       if (live.some(p => Math.hypot(p.x - x, p.y - y) < 45) || overlaps(list, x, y, shape)) continue
       const hex = 'sched' + g.i + ':' + f.id
       const old = prev.get(hex)
-      list.push(old || { hex, scenery: true, sched: gf, gate: g.ref, gateIdx: g.i, concourse: g.group, flight: '', airline: icao || '', type: ty,
-        liv: icao ? AIRLINES[icao] : GENERIC, shape, dx: x, dy: y, x, y, dh: g.hdg, track: g.hdg, dalt: 0, alt: 0, ground: true, gs: 0, vs: 0, phase: 'parked', hist: [], log: [] })
+      const plane = old || { hex, scenery: true, sched: gf, gate: g.ref, gateIdx: g.i, concourse: g.group, flight: '', airline: icao || '', type: ty,
+        liv: icao ? AIRLINES[icao] : GENERIC, shape, dx: x, dy: y, x, y, dh: g.hdg, track: g.hdg, dalt: 0, alt: 0, ground: true, gs: 0, vs: 0, phase: 'parked', hist: [], log: [] }
+      if (pushT && !plane.push) plane.push = { t0: pushT, base: [x, y], hdg: g.hdg, side: hash(g.i, 7) > .5 ? 1 : -1 }
+      list.push(plane)
       continue
     }
     const slot = Math.floor((t / 60000 + g.i * 37) / (g.group === 'cargo' ? 240 : 55))   // each gate turns over on its own clock
@@ -1882,4 +1916,5 @@ function gatePlanes_(t) {
 }
 
 // handy for debugging from the console
-window.tinyord = { planes, select, show, towerLog, runwayEvents, cam, goal, v3: () => v3, gatePlanes: () => gatePlanes(now()), parkedReal }
+window.tinyord = { planes, select, show, towerLog, runwayEvents, cam, goal, v3: () => v3, gatePlanes: () => gatePlanes(now()), parkedReal,
+  testPush: p => { p.push = { t0: now(), base: [p.dx, p.dy], hdg: p.dh, side: 1 } } }
