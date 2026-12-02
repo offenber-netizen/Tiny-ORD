@@ -287,6 +287,12 @@ function drawMap(t, night, flat) {
   ctx.beginPath(); ctx.arc(CENTER[0], CENTER[1], R * 1.45, 0, 7); ctx.clip()
   ctx.fillStyle = pal.land; ctx.fillRect(-R * 2, -R * 2, R * 4, R * 4)
   ctx.fillStyle = pal.grass; ctx.fill(paths.green)
+  if (s > .25 && !wxState.groundSnow) {        // mowing stripes, running east-west like the runways
+    ctx.save(); ctx.clip(paths.green); ctx.fillStyle = 'rgb(255 255 240 / .07)'
+    const x0 = cam.x - W / s, x1 = cam.x + W / s, y0 = cam.y - H / s, y1 = cam.y + H / s
+    for (let y = Math.floor(y0 / 24) * 24; y < y1; y += 24) ctx.fillRect(x0, y, x1 - x0, 12)
+    ctx.restore()
+  }
   ctx.fillStyle = wxState.groundSnow ? '#cfdbe3' : '#7aa3b8'; ctx.fill(paths.water)
   ctx.fillStyle = wxState.groundSnow ? '#d5dadd' : '#c7c8c6'; ctx.fill(paths.parking)
   // roads
@@ -303,10 +309,18 @@ function drawMap(t, night, flat) {
   ctx.strokeStyle = wxState.groundSnow ? '#a9afb5' : '#a3a8ad'; ctx.lineCap = 'round'
   for (const w in paths.taxi) { ctx.lineWidth = +w; ctx.stroke(paths.taxi[w]) }
   if (s > 0.35) { ctx.strokeStyle = 'rgb(240 196 40 / .85)'; ctx.lineWidth = Math.max(0.35, 0.8 / s); ctx.stroke(paths.taxiLine) }
+  if (s > 0.8) {   // concrete joints on the aprons
+    ctx.save(); ctx.clip(paths.apron); ctx.strokeStyle = 'rgb(90 95 100 / .16)'; ctx.lineWidth = .25
+    const x0 = cam.x - W / s, x1 = cam.x + W / s, y0 = cam.y - H / s, y1 = cam.y + H / s
+    ctx.beginPath(); for (let x = Math.floor(x0 / 7.5) * 7.5; x < x1; x += 7.5) { ctx.moveTo(x, y0); ctx.lineTo(x, y1) } for (let y = Math.floor(y0 / 7.5) * 7.5; y < y1; y += 7.5) { ctx.moveTo(x0, y); ctx.lineTo(x1, y) } ctx.stroke()
+    ctx.restore()
+  }
   if (s > 0.6) { ctx.strokeStyle = 'rgb(240 196 40 / .7)'; ctx.lineWidth = Math.max(0.3, 0.7 / s); ctx.stroke(paths.stand) }
   // runways
   ctx.lineCap = 'butt'
   for (const r of rwys) {
+    ctx.strokeStyle = '#8f949a'; ctx.lineWidth = r.w + 22                       // paved shoulders
+    ctx.beginPath(); ctx.moveTo(r.a[0] - r.ux * 60, r.a[1] - r.uy * 60); ctx.lineTo(r.b[0] + r.ux * 60, r.b[1] + r.uy * 60); ctx.stroke()
     ctx.strokeStyle = '#4e5359'; ctx.lineWidth = r.w + 7
     ctx.beginPath(); ctx.moveTo(r.a[0] - r.ux * 30, r.a[1] - r.uy * 30); ctx.lineTo(r.b[0] + r.ux * 30, r.b[1] + r.uy * 30); ctx.stroke()
   }
@@ -341,8 +355,19 @@ function drawRunwayMarkings(s) {
       ctx.fillRect(-half * .55 - 5, -330 - 45, 10, 45); ctx.fillRect(half * .55 - 5, -330 - 45, 10, 45)
     }
     localTransform(r.a[0], r.a[1], r.hdg)
+    const hw = r.w / 2
+    // concrete panel joints
+    if (s > .3) { ctx.fillStyle = 'rgb(30 34 38 / .18)'; for (let d = 0; d < r.len; d += 6) ctx.fillRect(-hw, -d, r.w, .18); for (let k = -hw; k <= hw; k += 7.6) ctx.fillRect(k, -r.len, .18, r.len) }
+    // rubber deposits from touchdowns at both ends
+    for (const [from, dir] of [[0, 1], [r.len, -1]]) for (let i = 0; i < 140; i++) {
+      const rr = (Math.sin(i * 12.9898 + r.len) * 43758.5453) % 1, rr2 = (Math.sin(i * 78.233 + r.w) * 12543.13) % 1
+      const d = from + dir * (300 + Math.abs(rr) * 650), x = (rr2 * 2 - 1) * 7.5
+      ctx.fillStyle = `rgb(18 20 22 / ${.05 + Math.abs(rr2) * .07})`; ctx.fillRect(x - .9, -d - 18, 1.8, 36)
+    }
     ctx.fillStyle = 'rgb(244 246 248 / .85)'
     for (let d = 130; d < r.len - 130; d += 60) ctx.fillRect(-0.45, -d - 36, 0.9, 36)
+    // side stripes along both edges
+    ctx.fillRect(-hw + 1, -r.len, .9, r.len); ctx.fillRect(hw - 1.9, -r.len, .9, r.len)
   }
   screenTransform()
 }

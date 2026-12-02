@@ -121,8 +121,9 @@ function fin({ y, z, rootC, tipC, h, sweep, t }) {
 function nacelle(r, l, x, y, z) {
   const prof = [[r * .78, 0], [r * .97, l * .05], [r, l * .2], [r * .98, l * .55], [r * .84, l * .85], [r * .62, l], [r * .3, l * 1.12], [0.01, l * 1.18]]
   const g = new THREE.LatheGeometry(prof.map(([a, b]) => new THREE.Vector2(a, b)), 18).rotateX(Math.PI / 2).translate(x, y, z)
-  const intake = new THREE.CircleGeometry(r * .8, 18).rotateY(Math.PI).translate(x, y, z + .02)
-  return { shell: g.toNonIndexed(), intake: intake.toNonIndexed() }
+  const intake = new THREE.CircleGeometry(r * .8, 24).rotateY(Math.PI).translate(x, y, z + .25)
+  const spinner = new THREE.ConeGeometry(r * .26, r * .55, 14).rotateX(-Math.PI / 2).translate(x, y, z + .25 - r * .27)
+  return { shell: g.toNonIndexed(), intake: intake.toNonIndexed(), spinner: spinner.toNonIndexed() }
 }
 
 // ---- assemble ----------------------------------------------------------------------------------
@@ -156,7 +157,7 @@ export function buildAircraft(sh) {
   const hstab = wingPair({ rootX: tTail ? 0 : R * .3, span: span * .19, y: tTail ? tailY + finH * .96 : y0 + R * .2, z: tTail ? tailZ + .75 * finH + len * .02 : tailZ + len * .04,
     rootC: len * .12, tipC: len * .05, sweep: .7, dihedral: tTail ? 0 : .1, t: .1 })
   // engines
-  const shells = [], intakes = [], pylons = [], props = []
+  const shells = [], intakes = [], pylons = [], props = [], spinners = []
   const er = sh.engD ? sh.engD / 2 * 1.08 : Math.max(bw * .27, .7) * (sh.cls === 'wide' || sh.cls === 'quad' ? 1.25 : 1)
   const el = sh.engD ? sh.engD * 1.7 : Math.max(len * .1, 2.6)
   if (mount === 'wing' || mount === 'prop') {
@@ -165,7 +166,7 @@ export function buildAircraft(sh) {
       const x = s * (R * .7 + (span / 2 - R * .7) * e), zLE = wingZ + wSweep * (Math.abs(x) - R * .7)
       const ey = mount === 'prop' ? wingY : wingY - er * 1.05
       const n = nacelle(mount === 'prop' ? er * .7 : er, mount === 'prop' ? el * 1.3 : el, x, ey, zLE - (mount === 'prop' ? el * .3 : el * .55))
-      shells.push(n.shell)
+      shells.push(n.shell); spinners.push(n.spinner)
       if (mount === 'prop') props.push(new THREE.CircleGeometry(span * .068, 28).rotateY(Math.PI).translate(x, ey, zLE - el * .3 - .25).toNonIndexed())
       else intakes.push(n.intake)
       if (mount === 'wing') pylons.push(new THREE.BoxGeometry(er * .25, er * .9, el * .7).translate(x, wingY - er * .35, zLE - el * .05).toNonIndexed())
@@ -174,10 +175,21 @@ export function buildAircraft(sh) {
   } else if (mount === 'tail') {
     for (const s of [-1, 1]) {
       const n = nacelle(er * .85, el, s * (R + er * 1.05), y0 + R * .25, len / 2 - len * .38)
-      shells.push(n.shell); intakes.push(n.intake)
+      shells.push(n.shell); intakes.push(n.intake); spinners.push(n.spinner)
       pylons.push(new THREE.BoxGeometry(er * 1.2, er * .3, el * .5).translate(s * (R + er * .3), y0 + R * .25, len / 2 - len * .38 + el * .5).toNonIndexed())
     }
   }
+  // flap-track fairings under the trailing edge, belly fairing at the wing root, APU exhaust in the tail cone
+  const fairings = []
+  if (mount === 'wing') for (const s of [-1, 1]) for (const e of [.22, .45, .68]) {
+    const x = s * (R * .7 + (span / 2 - R * .7) * e), c = rootC + (tipC - rootC) * e, zTE = wingZ + wSweep * (Math.abs(x) - R * .7) + c
+    // canoe-shaped fairing hugging the underside, sticking out just behind the trailing edge
+    const dihY = wingY + .09 * (Math.abs(x) - R * .7)
+    fairings.push(new THREE.SphereGeometry(1, 10, 6).scale(c * .045, c * .06, c * .32).translate(x, dihY - c * .035, zTE - c * .12).toNonIndexed())
+  }
+  if (mount === 'wing' || mount === 'tail') fairings.push(new THREE.SphereGeometry(1, 16, 8).scale(R * .92, R * .45, rootC * .75).translate(0, y0 - R * .72, wingZ + rootC * .45).toNonIndexed())
+  const apu = new THREE.CylinderGeometry(R * .09, R * .09, R * .4, 10).rotateX(Math.PI / 2).translate(0, y0 + R * .55, len / 2 - R * .1).toNonIndexed()
+  intakes.push(apu)
   // landing gear: nose leg and main bogies
   const gear = []
   const wheel = (x, z, r) => gear.push(new THREE.CylinderGeometry(r, r, r * .9, 10).rotateZ(Math.PI / 2).translate(x, r, z).toNonIndexed())
@@ -192,9 +204,9 @@ export function buildAircraft(sh) {
     for (const dz of rows) { wheel(x - .45, z0 + dz * wr * 1.1, wr); wheel(x + .45, z0 + dz * wr * 1.1, wr) }
   }
   Object.assign(out, {
-    fuse: f.geo, wing: mergeGeometries([wing, hstab, ...pylons].map(g => { g = g.index ? g.toNonIndexed() : g; g.deleteAttribute('uv'); return g })), tail,
+    fuse: f.geo, wing: mergeGeometries([wing, hstab, ...pylons, ...fairings].map(g => { g = g.index ? g.toNonIndexed() : g; g.deleteAttribute('uv'); return g })), tail,
     eng: shells.length ? mergeGeometries(shells) : null, intake: intakes.length ? mergeGeometries(intakes) : null,
-    props: props.length ? mergeGeometries(props) : null, winglets: wing.winglets || null, gear: mergeGeometries(gear), fuseLen: len, wingY, wingZ, wSweep, rootC, finH,
+    spinners: spinners.length ? mergeGeometries(spinners.map(g => { g.deleteAttribute('uv'); return g })) : null, props: props.length ? mergeGeometries(props) : null, winglets: wing.winglets || null, gear: mergeGeometries(gear), fuseLen: len, wingY, wingZ, wSweep, rootC, finH,
     tipL: wing.tipPoint,
   })
   cache.set(sh.cls, out)

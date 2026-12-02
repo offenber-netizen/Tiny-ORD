@@ -84,18 +84,35 @@ export function create(api) {
 
   // ---------- buildings ----------
   function hash(n) { n = Math.sin(n * 12.9898) * 43758.5453; return n - Math.floor(n) }
-  function extrude(features, height, maxR) {
+  // push a closed ring outward by d metres (mitred), for roof overhangs
+  function offsetRing(p, d) {
+    const n = p.length - 1; let area = 0
+    for (let k = 0; k < n; k++) area += p[k][0] * p[k + 1][1] - p[k + 1][0] * p[k][1]
+    const sg = area > 0 ? 1 : -1, out = []
+    for (let k = 0; k < n; k++) {
+      const a = p[(k - 1 + n) % n], b = p[k], c = p[(k + 1) % n]
+      const n1 = [(b[1] - a[1]), -(b[0] - a[0])], n2 = [(c[1] - b[1]), -(c[0] - b[0])]
+      const l1 = Math.hypot(...n1) || 1, l2 = Math.hypot(...n2) || 1
+      let mx = n1[0] / l1 + n2[0] / l2, my = n1[1] / l1 + n2[1] / l2; const ml = Math.hypot(mx, my) || 1
+      const k2 = Math.min(2.5, 2 / (ml * ml / 2 || 1))
+      out.push([b[0] + sg * mx / ml * d * Math.sqrt(k2), b[1] + sg * my / ml * d * Math.sqrt(k2)])
+    }
+    out.push(out[0]); return out
+  }
+  function extrude(features, height, maxR, base = 0, grow = 0) {
     const geos = []
     features.forEach((f, i) => {
-      const p = f.p
+      const p = grow ? offsetRing(f.p, grow) : f.p
       if (p.length < 4) return
       const cx = p[0][0], cy = p[0][1]
       if (Math.hypot(cx - CENTER[0], cy - CENTER[1]) > maxR) return
       const shape = new THREE.Shape()
       shape.moveTo(p[0][0], p[0][1])
       for (let k = 1; k < p.length - 1; k++) shape.lineTo(p[k][0], p[k][1])
-      const g = new THREE.ExtrudeGeometry(shape, { depth: height(f, i), bevelEnabled: false })
-      g.rotateX(-Math.PI / 2)
+      const h = typeof height === 'function' ? height(f, i) : height
+      if (h <= 0) return
+      const g = new THREE.ExtrudeGeometry(shape, { depth: h, bevelEnabled: false })
+      g.rotateX(-Math.PI / 2); if (base) g.translate(0, base, 0)
       geos.push(g.toNonIndexed ? g : g)
     })
     if (!geos.length) return null
@@ -105,15 +122,62 @@ export function create(api) {
   }
   const mats = {
     building: new THREE.MeshLambertMaterial({ color: 0xdad5cc }),
-    terminal: new THREE.MeshLambertMaterial({ color: 0xf2f4f5, emissive: 0xffc98a, emissiveIntensity: 0 }),
+    terminal: new THREE.MeshLambertMaterial({ color: 0xdcd8d0 }),
+    glass: new THREE.MeshStandardMaterial({ color: 0x6d879e, roughness: .12, metalness: .55, envMapIntensity: 1.1, emissive: 0xffd49a, emissiveIntensity: 0 }),
+    roof: new THREE.MeshLambertMaterial({ color: 0xf1f3f4 }),
     hangar: new THREE.MeshLambertMaterial({ color: 0xc8d0d8 }),
   }
   const blds = [
     ['building', extrude(MAP.building, (f, i) => 5 + hash(i) * 11, R * 1.35)],
-    ['terminal', extrude(MAP.terminal, (f, i) => /Rotunda|Hall/.test(f.n || '') ? 20 : 15, R * 2)],
+    ['terminal', extrude(MAP.terminal, 4.5, R * 2)],
+    ['glass', extrude(MAP.terminal, (f) => (/Rotunda|Hall/.test(f.n || '') ? 17 : 12) - 4.5, R * 2, 4.5)],
     ['hangar', extrude(MAP.hangar, () => 24, R * 2)],
   ]
+  // roof slabs sit on top of each terminal's glass band and overhang it
+  { const roofs = []; MAP.terminal.forEach(f => { const top = /Rotunda|Hall/.test(f.n || '') ? 17 : 12; const g = extrude([f], 1.6, R * 2, top, 1.4); if (g) roofs.push(g) }); blds.push(['roof', roofs.length ? mergeGeometries(roofs) : null]) }
   for (const [k, g] of blds) if (g) { const m = new THREE.Mesh(g, mats[k]); m.castShadow = m.receiveShadow = true; scene.add(m) }
+  // rooftop plant: air handlers and vents scattered over the terminal roofs
+  {
+    const pts = [], inside = (p, x, y) => { let c = false; for (let i = 0, j = p.length - 1; i < p.length; j = i++) if ((p[i][1] > y) !== (p[j][1] > y) && x < (p[j][0] - p[i][0]) * (y - p[i][1]) / (p[j][1] - p[i][1]) + p[i][0]) c = !c; return c }
+    let s = 3; const r = () => ((s = s * 16807 % 2147483647) / 2147483647)
+    for (const f of MAP.terminal) {
+      const xs = f.p.map(q => q[0]), ys = f.p.map(q => q[1]), x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys)
+      const top = (/Rotunda|Hall/.test(f.n || '') ? 17 : 12) + 1.6, n = Math.min(60, (x1 - x0) * (y1 - y0) / 2500)
+      for (let k = 0, tries = 0; k < n && tries < n * 6; tries++) { const x = x0 + r() * (x1 - x0), y = y0 + r() * (y1 - y0); if (inside(f.p, x, y)) { pts.push([x, y, top, r()]); k++ } }
+    }
+    const unit = new THREE.InstancedMesh(new THREE.BoxGeometry(5, 2.2, 3.2).translate(0, 1.1, 0), new THREE.MeshLambertMaterial({ color: 0xb9bfc5 }), pts.length)
+    const m4 = new THREE.Matrix4(), q4 = new THREE.Quaternion(), e4 = new THREE.Euler()
+    pts.forEach(([x, y, z, a], i) => { e4.set(0, a * Math.PI, 0); q4.setFromEuler(e4); m4.compose(new THREE.Vector3(x, z, -y), q4, new THREE.Vector3(.6 + a, .7 + a * .6, .6 + a)); unit.setMatrixAt(i, m4) })
+    unit.castShadow = true; scene.add(unit)
+  }
+  // runway hold-short signs where taxiways approach a runway: red "mandatory" boards on short legs
+  {
+    const sc = document.createElement('canvas'); sc.width = 256; sc.height = 64; const sg = sc.getContext('2d')
+    sg.fillStyle = '#c8102e'; sg.fillRect(0, 0, 170, 64); sg.fillStyle = '#111'; sg.fillRect(170, 0, 86, 64)
+    sg.fillStyle = '#fff'; sg.font = '700 40px "JetBrains Mono", monospace'; sg.textAlign = 'center'; sg.textBaseline = 'middle'; sg.fillText('28C-10C', 85, 34)
+    sg.fillStyle = '#ffd400'; sg.fillText('B', 213, 34)
+    const signTex = new THREE.CanvasTexture(sc); signTex.colorSpace = THREE.SRGBColorSpace
+    const spots = []
+    const near = (x, y) => { let best = null; for (const r of rwys) { const dx = x - r.a[0], dy = y - r.a[1], al = dx * r.ux + dy * r.uy; if (al < -150 || al > r.len + 150) continue; const cr = Math.abs(-dx * r.uy + dy * r.ux) - (r.w / 2 + 75); if (!best || Math.abs(cr) < Math.abs(best.cr)) best = { r, cr } } return best }
+    for (const f of MAP.taxiway) {
+      let prev = null
+      for (let k = 1; k < f.p.length; k++) {
+        const [ax, ay] = f.p[k - 1], [bx, by] = f.p[k], L = Math.hypot(bx - ax, by - ay)
+        for (let d = 0; d < L; d += 6) {
+          const x = ax + (bx - ax) * d / L, y = ay + (by - ay) * d / L, n = near(x, y)
+          if (n && prev && Math.sign(n.cr) !== Math.sign(prev.cr) && !spots.some(q => Math.hypot(q[0] - x, q[1] - y) < 60)) {
+            const tx = (bx - ax) / L, ty = (by - ay) / L
+            spots.push([x - ty * 22, y + tx * 22, Math.atan2(tx, ty)])          // to the left of the taxiway centreline
+          }
+          prev = n
+        }
+      }
+    }
+    const signs = new THREE.InstancedMesh(new THREE.BoxGeometry(4, 1.1, .35).translate(0, 1.0, 0), new THREE.MeshLambertMaterial({ map: signTex, toneMapped: false }), spots.length)
+    const m4 = new THREE.Matrix4(), q4 = new THREE.Quaternion(), e4 = new THREE.Euler()
+    spots.forEach(([x, y, a], i) => { e4.set(0, -a, 0); q4.setFromEuler(e4); m4.compose(new THREE.Vector3(x, 0, -y), q4, new THREE.Vector3(1, 1, 1)); signs.setMatrixAt(i, m4) })
+    signs.castShadow = true; scene.add(signs)
+  }
   for (const m of Object.values(mats)) m.toneMapped = false
   // the control tower in the middle of the field
   const tower = new THREE.Group()
@@ -274,6 +338,14 @@ export function create(api) {
   const spriteMats = {}
   const lightSprite = c => { const m = spriteMats[c] ||= new THREE.SpriteMaterial({ map: glowTex, color: c, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }); const s = new THREE.Sprite(m); s.renderOrder = 3; return s }
   const meshes = new Map()
+  // engine fan face: dark blades fanning out from the hub
+  const fanTex = (() => {
+    const c = document.createElement('canvas'); c.width = c.height = 128; const g = c.getContext('2d')
+    g.fillStyle = '#16191d'; g.fillRect(0, 0, 128, 128)
+    g.strokeStyle = '#59606a'; g.lineWidth = 3
+    for (let i = 0; i < 22; i++) { const a = i / 22 * Math.PI * 2; g.beginPath(); g.moveTo(64 + Math.cos(a) * 14, 64 + Math.sin(a) * 14); g.quadraticCurveTo(64 + Math.cos(a + .25) * 40, 64 + Math.sin(a + .25) * 40, 64 + Math.cos(a + .45) * 62, 64 + Math.sin(a + .45) * 62); g.stroke() }
+    const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t
+  })()
   const stdCache = new Map()
   const std = (key, make) => stdCache.get(key) || stdCache.set(key, make()).get(key)
   const paint = (map, rough = .42) => std(map.uuid, () => new THREE.MeshStandardMaterial({ map, roughness: rough, metalness: 0, envMapIntensity: .25 }))
@@ -294,7 +366,8 @@ export function create(api) {
     if (g.eng) parts.push(new THREE.Mesh(g.eng, solid(tx.eng || liv.eng, .35, .3)))
     if (g.winglets) parts.push(new THREE.Mesh(g.winglets, solid(tx.tip || liv.tail, .4, .1)))
     if (g.props) { const pm = new THREE.Mesh(g.props, new THREE.MeshBasicMaterial({ color: 0x20252b, transparent: true, opacity: .35, side: THREE.DoubleSide, depthWrite: false })); model.add(pm) }
-    if (g.intake && !p.scenery) parts.push(new THREE.Mesh(g.intake, solid('#15191e', .6, .4)))
+    if (g.intake) parts.push(new THREE.Mesh(g.intake, std('fan', () => new THREE.MeshStandardMaterial({ map: fanTex, roughness: .5, metalness: .4 }))))
+    if (g.spinners) parts.push(new THREE.Mesh(g.spinners, solid('#c9ced3', .25, .8)))
     let gear = null
     if (g.gear) { gear = new THREE.Mesh(g.gear, solid('#2b2f34', .7, .2)); parts.push(gear) }
     for (const q of parts) { q.castShadow = true; q.receiveShadow = true; model.add(q) }
@@ -334,7 +407,7 @@ export function create(api) {
     const g = buildAircraft(p.shape), liv = p.liv
     const tx = liveryTextures(p.airline, liv, p.airline && api.airlineName(p.airline), g.fuseLen)
     const defs = [[g.fuse, paint(tx.fuse)], [g.wing, solid(liv.wing === '#9aa3ad' || liv.wing === '#9ba3ab' ? '#c3c9cf' : liv.wing, .5, .35)], [g.tail, paint(tx.fin, .35)],
-      [g.eng, solid(tx.eng || liv.eng, .35, .3)], [g.winglets, solid(tx.tip || liv.tail, .4, .1)], [g.props, propMat], [g.gear, solid('#2b2f34', .7, .2)]].filter(d => d[0])
+      [g.eng, solid(tx.eng || liv.eng, .35, .3)], [g.winglets, solid(tx.tip || liv.tail, .4, .1)], [g.props, propMat], [g.intake, std('fan', () => new THREE.MeshStandardMaterial({ map: fanTex, roughness: .5, metalness: .4 }))], [g.spinners, solid('#c9ced3', .25, .8)], [g.gear, solid('#2b2f34', .7, .2)]].filter(d => d[0])
     const cap = 80
     b = { cap, parts: defs.map(([geo, m]) => { const im = new THREE.InstancedMesh(geo, m, cap); im.castShadow = im.receiveShadow = true; im.count = 0; im.frustumCulled = false; scene.add(im); return im }) }
     gateBatches.set(key, b)
@@ -527,7 +600,7 @@ export function create(api) {
     sunL.intensity = 2.6 * clamp(sun.elev / 8, 0, 1) * (1 - state.wxCover * .35)
     hemi.intensity = .45 + (sun.elev > 2 ? .95 : 1.3) * day
     hemi.color.setRGB(.9 * day + .35 * night, .94 * day + .42 * night, day + .7 * night)
-    mats.terminal.emissiveIntensity = .07 * night
+    mats.glass.emissiveIntensity = .75 * night
     cab.material.emissiveIntensity = .9 * night
     for (const m of cloudMats) m.color.setRGB(1 - night * .8, 1 - night * .78, 1 - night * .72)
     under.material.color.setRGB(.89 - night * .75, .91 - night * .74, .93 - night * .7)
