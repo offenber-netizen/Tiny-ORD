@@ -1731,7 +1731,7 @@ function syncParked(list) {
     }
     if (pendingSelect === a.hex) { pendingSelect = null; selected = p; renderPlane(true) }
   }
-  for (const hex of [...parkedReal.keys()]) if (!seenHex.has(hex) || planes.has(hex)) { if (selected === parkedReal.get(hex)) deselect(); parkedReal.delete(hex) }
+  for (const hex of [...parkedReal.keys()]) if (!hex.startsWith('gal') && (!seenHex.has(hex) || planes.has(hex))) { if (selected === parkedReal.get(hex)) deselect(); parkedReal.delete(hex) }
   gateCache.at = 0
 }
 function buildGates() {
@@ -1917,4 +1917,12 @@ function gatePlanes_(t) {
 
 // handy for debugging from the console
 window.tinyord = { planes, select, show, towerLog, runwayEvents, cam, goal, v3: () => v3, gatePlanes: () => gatePlanes(now()), parkedReal,
+  // test-only: park a row of aircraft types side by side (used to check the 3D models)
+  gallery(types, x0, y0, gap = 80, hdg = 0) {
+    types.forEach(([type, al], i) => {
+      const shape = shapeOf(type), x = x0 + i * gap, y = y0
+      parkedReal.set('gal' + i, { hex: 'gal' + i, flight: '', reg: '', type, shape, liv: AIRLINES[al] || GENERIC, airline: al, x, y, dx: x, dy: y, dh: hdg, track: hdg,
+        alt: 0, dalt: 0, vs: 0, gs: 0, ground: true, phase: 'parked', parkedReal: true, gateIdx: -1, hist: [], log: [] })
+    }); gateCache.at = 0
+  },
   testPush: p => { p.push = { t0: now(), base: [p.dx, p.dy], hdg: p.dh, side: 1 } } }

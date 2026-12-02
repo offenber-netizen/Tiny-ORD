@@ -129,15 +129,48 @@ const TYPE_CLASS = {
   EC35: 'heli', EC45: 'heli', A109: 'heli', B407: 'heli', AS50: 'heli', R44: 'heli', S76: 'heli', EC30: 'heli', B06: 'heli',
 }
 export const RARE_TYPES = new Set(['A388', 'B744', 'B748', 'B74F', 'A346', 'A343', 'AN12', 'C17', 'MD11', 'B779', 'A35K', 'B762', 'A306', 'A310', 'B712', 'MD88', 'C5M', 'AN24'])
+// Real dimensions per type: [length m, span m, fuselage diameter m, engine fan-case diameter m, features]
+// tip: wingtip style; hump/deck2: 747 upper deck / A380 double deck; bogie: wheels per main gear leg;
+// tailEngine: MD-11 centre engine; nose: 'pointed' (737/757 family) or 'smooth' (787)
+const B737 = { tip: 'blended', nose: 'pointed', bogie: 2 }, MAX = { tip: 'split', nose: 'pointed', bogie: 2 }
+const NEO = { tip: 'sharklet', bogie: 2 }, CEO = { tip: 'fence', bogie: 2 }
+const TYPE_DIMS = {
+  A319: [33.8, 35.8, 3.95, 2.0, CEO], A320: [37.6, 35.8, 3.95, 2.0, CEO], A321: [44.5, 35.8, 3.95, 2.0, NEO],
+  A19N: [33.8, 35.8, 3.95, 2.3, NEO], A20N: [37.6, 35.8, 3.95, 2.3, NEO], A21N: [44.5, 35.8, 3.95, 2.3, NEO],
+  BCS1: [35.0, 35.1, 3.7, 2.05, { tip: 'raked', bogie: 2 }], BCS3: [38.7, 35.1, 3.7, 2.05, { tip: 'raked', bogie: 2 }],
+  B736: [31.2, 35.8, 3.76, 1.85, B737], B737: [33.6, 35.8, 3.76, 1.85, B737], B738: [39.5, 35.8, 3.76, 1.85, B737], B739: [42.1, 35.8, 3.76, 1.85, B737],
+  B37M: [35.6, 35.9, 3.76, 2.05, MAX], B38M: [39.5, 35.9, 3.76, 2.05, MAX], B39M: [42.2, 35.9, 3.76, 2.05, MAX], B3XM: [43.8, 35.9, 3.76, 2.05, MAX],
+  B752: [47.3, 38.1, 3.76, 2.3, { tip: 'blended', nose: 'pointed', bogie: 4 }], B753: [54.4, 38.1, 3.76, 2.3, { tip: 'blended', nose: 'pointed', bogie: 4 }],
+  B762: [48.5, 47.6, 5.03, 2.7, { tip: 'none', bogie: 4 }], B763: [54.9, 47.6, 5.03, 2.7, { tip: 'blended', bogie: 4 }], B764: [61.4, 51.9, 5.03, 2.7, { tip: 'raked', bogie: 4 }],
+  B772: [63.7, 60.9, 6.2, 3.2, { tip: 'none', bogie: 6 }], B77L: [63.7, 64.8, 6.2, 3.45, { tip: 'raked', bogie: 6 }], B77W: [73.9, 64.8, 6.2, 3.45, { tip: 'raked', bogie: 6 }],
+  B779: [76.7, 71.8, 6.2, 3.6, { tip: 'folding', bogie: 6 }],
+  B788: [56.7, 60.1, 5.77, 2.9, { tip: 'raked', nose: 'smooth', bogie: 4 }], B789: [62.8, 60.1, 5.77, 2.9, { tip: 'raked', nose: 'smooth', bogie: 4 }], B78X: [68.3, 60.1, 5.77, 2.9, { tip: 'raked', nose: 'smooth', bogie: 4 }],
+  A332: [58.8, 60.3, 5.64, 2.7, { tip: 'airbus', bogie: 4 }], A333: [63.7, 60.3, 5.64, 2.7, { tip: 'airbus', bogie: 4 }], A339: [63.7, 64.0, 5.64, 3.0, { tip: 'sharklet', bogie: 4 }],
+  A359: [66.8, 64.75, 5.96, 3.0, { tip: 'curved', nose: 'smooth', bogie: 4 }], A35K: [73.8, 64.75, 5.96, 3.0, { tip: 'curved', nose: 'smooth', bogie: 6 }],
+  A388: [72.7, 79.8, 7.14, 3.0, { tip: 'fence', deck2: true, bogie: 6 }],
+  B744: [70.7, 64.4, 6.5, 2.7, { tip: 'blended', hump: .25, bogie: 4 }], B74F: [70.7, 64.4, 6.5, 2.7, { tip: 'blended', hump: .22, bogie: 4 }], B748: [76.3, 68.4, 6.5, 2.9, { tip: 'raked', hump: .3, bogie: 4 }],
+  MD11: [61.6, 51.7, 6.0, 2.7, { tip: 'blended', tailEngine: true, bogie: 4 }],
+  E170: [29.9, 26.0, 3.0, 1.45, { tip: 'blended', bogie: 2 }], E75L: [31.7, 26.0, 3.0, 1.45, { tip: 'blended', bogie: 2 }], E75S: [31.7, 26.0, 3.0, 1.45, { tip: 'blended', bogie: 2 }],
+  E190: [36.2, 28.7, 3.0, 1.6, { tip: 'blended', bogie: 2 }], E195: [38.7, 28.7, 3.0, 1.6, { tip: 'blended', bogie: 2 }],
+  E290: [36.2, 33.7, 3.0, 2.0, { tip: 'raked', bogie: 2 }], E295: [41.5, 35.1, 3.0, 2.0, { tip: 'raked', bogie: 2 }],
+  CRJ2: [26.8, 21.2, 2.7, 1.3, { tip: 'blended', bogie: 2 }], CRJ7: [32.5, 23.2, 2.7, 1.4, { tip: 'blended', bogie: 2 }], CRJ9: [36.2, 24.9, 2.7, 1.4, { tip: 'blended', bogie: 2 }], CRJX: [39.1, 26.2, 2.7, 1.4, { tip: 'blended', bogie: 2 }],
+  E135: [26.3, 20.0, 2.28, 1.2, { tip: 'none', bogie: 2 }], E145: [29.9, 20.0, 2.28, 1.2, { tip: 'none', bogie: 2 }], E45X: [29.9, 21.0, 2.28, 1.2, { tip: 'none', bogie: 2 }],
+  DH8D: [32.8, 28.4, 2.7, 1.3, { tip: 'none', bogie: 2 }], AT76: [27.2, 27.1, 2.6, 1.2, { tip: 'none', bogie: 2 }], AT72: [27.2, 27.1, 2.6, 1.2, { tip: 'none', bogie: 2 }],
+}
 export function shapeOf(type, cat) {
   const c = TYPE_CLASS[type]
-  if (c) return { cls: c, ...SHAPES[c] }
-  if (cat === 'A7') return { cls: 'heli', ...SHAPES.heli }
-  if (cat === 'A5') return { cls: 'wide', ...SHAPES.wide }
-  if (cat === 'A4') return { cls: 'long', ...SHAPES.long }
-  if (cat === 'A1') return { cls: 'ga', ...SHAPES.ga }
-  if (cat === 'A2') return { cls: 'bizjet', ...SHAPES.bizjet }
-  return { cls: 'narrow', ...SHAPES.narrow }
+  let base
+  if (c) base = { cls: c, ...SHAPES[c] }
+  else if (cat === 'A7') base = { cls: 'heli', ...SHAPES.heli }
+  else if (cat === 'A5') base = { cls: 'wide', ...SHAPES.wide }
+  else if (cat === 'A4') base = { cls: 'long', ...SHAPES.long }
+  else if (cat === 'A1') base = { cls: 'ga', ...SHAPES.ga }
+  else if (cat === 'A2') base = { cls: 'bizjet', ...SHAPES.bizjet }
+  else base = { cls: 'narrow', ...SHAPES.narrow }
+  const d = TYPE_DIMS[type]
+  if (!d) return { ...base, key: base.cls, feat: {} }
+  const [len, span, body, engD, feat] = d
+  return { ...base, key: type, len, span, body, engD, feat, eng: ['A388', 'B744', 'B74F', 'B748'].includes(type) ? 4 : feat.tailEngine ? 3 : base.eng }
 }
 
 // Draws a top-down aircraft centred at 0,0 pointing up (-y), in metres. `ctx` already scaled.
