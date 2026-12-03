@@ -123,7 +123,7 @@ export function create(api) {
   const mats = {
     building: new THREE.MeshLambertMaterial({ color: 0xdad5cc }),
     terminal: new THREE.MeshLambertMaterial({ color: 0xdcd8d0 }),
-    glass: new THREE.MeshStandardMaterial({ color: 0x6d879e, roughness: .12, metalness: .55, envMapIntensity: 1.1, emissive: 0xffd49a, emissiveIntensity: 0 }),
+    glass: new THREE.MeshStandardMaterial({ color: 0x6d879e, roughness: .12, metalness: .55, envMapIntensity: 1.1, emissive: 0xffc98a, emissiveIntensity: 0 }),
     roof: new THREE.MeshLambertMaterial({ color: 0xf1f3f4 }),
     hangar: new THREE.MeshLambertMaterial({ color: 0xc8d0d8 }),
   }
@@ -213,8 +213,9 @@ export function create(api) {
   points(lights.taxi, 0x40ff90, 5, 0.3)
   points(lights.flood, 0xff9a40, 26, 20)
   points(lights.road, 0xff9a3c, 14, 9)
-  points(lights.window, 0xffcf8a, 3.6, 9, q => !xmas || q[2] >= .35)
-  if (xmas) { points(lights.window, 0xff4040, 4, 11, q => q[2] < .17); points(lights.window, 0x40e070, 4, 11, q => q[2] >= .17 && q[2] < .35) }
+  const winPts = points(lights.window, 0xffcf8a, 2.4, 9, q => !xmas || q[2] >= .35)
+  winPts.userData.dim = true
+  if (xmas) { points(lights.window, 0xff4040, 2.8, 11, q => q[2] < .17).userData.dim = true; points(lights.window, 0x40e070, 2.8, 11, q => q[2] >= .17 && q[2] < .35).userData.dim = true }
 
   // approach lights and the sequenced flasher, rebuilt when the landing runways change
   const appr = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ color: 0xffffff, size: 10, map: glowTex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0 }))
@@ -613,7 +614,7 @@ export function create(api) {
     sunL.intensity = 2.6 * clamp(sun.elev / 8, 0, 1) * (1 - state.wxCover * .35)
     hemi.intensity = .45 + (sun.elev > 2 ? .95 : 1.3) * day
     hemi.color.setRGB(.9 * day + .35 * night, .94 * day + .42 * night, day + .7 * night)
-    mats.glass.emissiveIntensity = .75 * night
+    mats.glass.emissiveIntensity = .2 * night
     for (const m of glowMats) m.emissiveIntensity = 1.4 * night
     cab.material.emissiveIntensity = .9 * night
     for (const m of cloudMats) m.color.setRGB(1 - night * .8, 1 - night * .78, 1 - night * .72)
@@ -621,7 +622,7 @@ export function create(api) {
     clouds.rotation.y = Math.sin(t / 120000) * .02
     // night lights scale with distance so they stay visible from far away
     const lk = clamp(camD / 2200, .6, 3), lightA = clamp(Math.max(night, state.fog * .7) * 1.2, 0, 1)
-    for (const { pts, size } of pointSets) { pts.material.opacity = lightA; pts.material.size = size * lk; pts.visible = lightA > .02 }
+    for (const { pts, size } of pointSets) { pts.material.opacity = pts.userData.dim ? lightA * .55 : lightA; pts.material.size = size * lk; pts.visible = lightA > .02 }
     setApproach(state.active)
     appr.material.opacity = lightA; appr.material.size = 10 * lk
     rabbit.material.opacity = lightA; rabbit.material.size = 40 * lk
