@@ -121,11 +121,11 @@ export function create(api) {
     return merged
   }
   const mats = {
-    building: new THREE.MeshLambertMaterial({ color: 0xdad5cc }),
-    terminal: new THREE.MeshLambertMaterial({ color: 0xdcd8d0 }),
+    building: new THREE.MeshLambertMaterial({ color: 0xb9b0aa }),
+    terminal: new THREE.MeshLambertMaterial({ color: 0xcdc5bd }),
     glass: new THREE.MeshStandardMaterial({ color: 0x6d879e, roughness: .12, metalness: .55, envMapIntensity: 1.1, emissive: 0xffc98a, emissiveIntensity: 0 }),
-    roof: new THREE.MeshLambertMaterial({ color: 0xf1f3f4 }),
-    hangar: new THREE.MeshLambertMaterial({ color: 0xc8d0d8 }),
+    roof: new THREE.MeshLambertMaterial({ color: 0xe6e3df }),
+    hangar: new THREE.MeshLambertMaterial({ color: 0xa9b3bb }),
   }
   const blds = [
     ['building', extrude(MAP.building, (f, i) => 5 + hash(i) * 11, R * 1.35)],

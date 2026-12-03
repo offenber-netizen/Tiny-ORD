@@ -93,12 +93,43 @@ const season = (() => {
   return m === 11 || m <= 1 ? 'winter' : m <= 4 ? 'spring' : m <= 7 ? 'summer' : 'fall'
 })()
 const PALETTE = {
-  winter: { land: '#cdc6ae', grass: '#b7b58f', tree: '#a59e86', field: '#c5bf9f' },
-  spring: { land: '#b9c39a', grass: '#9fbd78', tree: '#7ea062', field: '#aec58a' },
-  summer: { land: '#b7bf95', grass: '#97b46e', tree: '#6f9257', field: '#a7bc7f' },
-  fall:   { land: '#c4bd98', grass: '#b0b17a', tree: '#b98e57', field: '#bdb586' },
+  // rich diorama colours (after Tiny SFO): deep greens, warm mauve-brown ground and concrete, slate pavement
+  winter: { land: '#6f645e', grass: '#56693e', tree: '#3e5131', field: '#61703f' },
+  spring: { land: '#6a6656', grass: '#4f7438', tree: '#355a29', field: '#5b7b3b' },
+  summer: { land: '#6a6655', grass: '#4b7033', tree: '#32562a', field: '#587838' },
+  fall:   { land: '#71645a', grass: '#5d6c37', tree: '#7a5a30', field: '#6c7138' },
 }
 const SNOW = { land: '#e9edf0', grass: '#e3e8ec', tree: '#c9d1d6', field: '#edf1f3' }
+
+// grass texture: worn dirt patches, darker clumps and speckle, tiled in world space (1 px = 0.8 m)
+const grassPats = new WeakMap()
+let grassTile = null
+function grassPattern(c) {
+  if (!grassTile) {
+    const N = 512, cv = document.createElement('canvas'); cv.width = cv.height = N
+    const g = cv.getContext('2d'), r = rnd(11)
+    const wrap = (x, y, f) => { for (const dx of [-N, 0, N]) for (const dy of [-N, 0, N]) f(x + dx, y + dy) }
+    for (let i = 0; i < 900; i++) {   // fine speckle: lighter and darker blades
+      const x = r() * N, y = r() * N, l = r() < .5
+      g.fillStyle = l ? 'rgba(170,190,110,.16)' : 'rgba(20,40,15,.18)'; g.fillRect(x, y, 1 + r() * 2, 1 + r() * 2)
+    }
+    for (let i = 0; i < 40; i++) {    // darker clumps
+      const x = r() * N, y = r() * N, rad = 8 + r() * 26
+      wrap(x, y, (X, Y) => { const gr = g.createRadialGradient(X, Y, 0, X, Y, rad); gr.addColorStop(0, 'rgba(25,45,18,.28)'); gr.addColorStop(1, 'rgba(25,45,18,0)'); g.fillStyle = gr; g.beginPath(); g.arc(X, Y, rad, 0, 7); g.fill() })
+    }
+    for (let i = 0; i < 14; i++) {    // worn dirt patches: clusters of irregular blobs
+      const cx = r() * N, cy = r() * N, k = 6 + r() * 14 | 0
+      for (let j = 0; j < k; j++) {
+        const x = cx + (r() - .5) * 60, y = cy + (r() - .5) * 40, rx = 3 + r() * 11, ry = 2 + r() * 7
+        wrap(x, y, (X, Y) => { g.fillStyle = `rgba(${122 + r() * 16 | 0},${106 + r() * 12 | 0},${80 + r() * 10 | 0},${.22 + r() * .25})`; g.beginPath(); g.ellipse(X, Y, rx, ry, r() * 3, 0, 7); g.fill() })
+      }
+    }
+    grassTile = cv
+  }
+  let pat = grassPats.get(c)
+  if (!pat) { pat = c.createPattern(grassTile, 'repeat'); pat.setTransform(new DOMMatrix([.8, 0, 0, .8, 0, 0])); grassPats.set(c, pat) }
+  return pat
+}
 
 function poly(p) { const q = new Path2D(); q.moveTo(p[0][0], p[0][1]); for (let i = 1; i < p.length; i++) q.lineTo(p[i][0], p[i][1]); return q }
 function buildPaths() {
@@ -287,30 +318,31 @@ function drawMap(t, night, flat) {
   ctx.beginPath(); ctx.arc(CENTER[0], CENTER[1], R * 1.45, 0, 7); ctx.clip()
   ctx.fillStyle = pal.land; ctx.fillRect(-R * 2, -R * 2, R * 4, R * 4)
   ctx.fillStyle = pal.grass; ctx.fill(paths.green)
+  if (!wxState.groundSnow) { ctx.fillStyle = grassPattern(ctx); ctx.fill(paths.green) }
   if (s > .25 && !wxState.groundSnow) {        // mowing stripes, running east-west like the runways
-    ctx.save(); ctx.clip(paths.green); ctx.fillStyle = 'rgb(255 255 240 / .07)'
+    ctx.save(); ctx.clip(paths.green); ctx.fillStyle = 'rgb(200 230 150 / .035)'
     const x0 = cam.x - W / s, x1 = cam.x + W / s, y0 = cam.y - H / s, y1 = cam.y + H / s
     for (let y = Math.floor(y0 / 24) * 24; y < y1; y += 24) ctx.fillRect(x0, y, x1 - x0, 12)
     ctx.restore()
   }
-  ctx.fillStyle = wxState.groundSnow ? '#cfdbe3' : '#7aa3b8'; ctx.fill(paths.water)
-  ctx.fillStyle = wxState.groundSnow ? '#d5dadd' : '#c7c8c6'; ctx.fill(paths.parking)
+  ctx.fillStyle = wxState.groundSnow ? '#cfdbe3' : '#24485f'; ctx.fill(paths.water)
+  ctx.fillStyle = wxState.groundSnow ? '#d5dadd' : '#5d5560'; ctx.fill(paths.parking)
   // roads
   ctx.lineCap = 'round'; ctx.lineJoin = 'round'
-  ctx.strokeStyle = wxState.groundSnow ? '#c7ccd0' : '#e9e5da'; ctx.lineWidth = Math.max(7, 1.2 / s); ctx.stroke(paths.road)
-  ctx.strokeStyle = '#a9a59b'; ctx.lineWidth = Math.max(16, 2.4 / s); ctx.stroke(paths.major)
-  ctx.strokeStyle = wxState.groundSnow ? '#d9dde0' : '#f6f2e6'; ctx.lineWidth = Math.max(12, 1.6 / s); ctx.stroke(paths.major)
+  ctx.strokeStyle = wxState.groundSnow ? '#c7ccd0' : '#4c4652'; ctx.lineWidth = Math.max(7, 1.2 / s); ctx.stroke(paths.road)
+  ctx.strokeStyle = '#2e2a33'; ctx.lineWidth = Math.max(16, 2.4 / s); ctx.stroke(paths.major)
+  ctx.strokeStyle = wxState.groundSnow ? '#d9dde0' : '#4a4450'; ctx.lineWidth = Math.max(12, 1.6 / s); ctx.stroke(paths.major)
   // rail
   ctx.strokeStyle = '#7d8187'; ctx.lineWidth = Math.max(3, 1 / s); ctx.setLineDash([]); ctx.stroke(paths.rail)
   ctx.strokeStyle = 'rgb(60 100 160 / .25)'; ctx.lineWidth = Math.max(6, 1 / s); ctx.stroke(paths.tunnel)
   ctx.strokeStyle = '#9097a0'; ctx.lineWidth = Math.max(4, 1 / s); ctx.stroke(paths.atsTrack)
   // airside pavement
-  ctx.fillStyle = wxState.groundSnow ? '#b9bfc4' : '#b3b7ba'; ctx.fill(paths.apron)
-  ctx.strokeStyle = wxState.groundSnow ? '#a9afb5' : '#a3a8ad'; ctx.lineCap = 'round'
+  ctx.fillStyle = wxState.groundSnow ? '#b9bfc4' : '#86766f'; ctx.fill(paths.apron)
+  ctx.strokeStyle = wxState.groundSnow ? '#a9afb5' : '#34374a'; ctx.lineCap = 'round'
   for (const w in paths.taxi) { ctx.lineWidth = +w; ctx.stroke(paths.taxi[w]) }
   if (s > 0.35) { ctx.strokeStyle = 'rgb(240 196 40 / .85)'; ctx.lineWidth = Math.max(0.35, 0.8 / s); ctx.stroke(paths.taxiLine) }
   if (s > 0.8) {   // concrete joints on the aprons
-    ctx.save(); ctx.clip(paths.apron); ctx.strokeStyle = 'rgb(90 95 100 / .16)'; ctx.lineWidth = .25
+    ctx.save(); ctx.clip(paths.apron); ctx.strokeStyle = 'rgb(50 38 36 / .28)'; ctx.lineWidth = .3
     const x0 = cam.x - W / s, x1 = cam.x + W / s, y0 = cam.y - H / s, y1 = cam.y + H / s
     ctx.beginPath(); for (let x = Math.floor(x0 / 7.5) * 7.5; x < x1; x += 7.5) { ctx.moveTo(x, y0); ctx.lineTo(x, y1) } for (let y = Math.floor(y0 / 7.5) * 7.5; y < y1; y += 7.5) { ctx.moveTo(x0, y); ctx.lineTo(x1, y) } ctx.stroke()
     ctx.restore()
@@ -319,9 +351,13 @@ function drawMap(t, night, flat) {
   // runways
   ctx.lineCap = 'butt'
   for (const r of rwys) {
-    ctx.strokeStyle = '#8f949a'; ctx.lineWidth = r.w + 22                       // paved shoulders
+    ctx.strokeStyle = wxState.groundSnow ? '#8f949a' : '#7b6b66'; ctx.lineWidth = r.w + 22   // paved shoulders
     ctx.beginPath(); ctx.moveTo(r.a[0] - r.ux * 60, r.a[1] - r.uy * 60); ctx.lineTo(r.b[0] + r.ux * 60, r.b[1] + r.uy * 60); ctx.stroke()
-    ctx.strokeStyle = '#4e5359'; ctx.lineWidth = r.w + 7
+    if (!wxState.groundSnow) {   // teal blast pads beyond each end
+      ctx.strokeStyle = '#1f7a63'; ctx.lineWidth = r.w
+      for (const [p, sg] of [[r.a, -1], [r.b, 1]]) { ctx.beginPath(); ctx.moveTo(p[0] + r.ux * sg * 6, p[1] + r.uy * sg * 6); ctx.lineTo(p[0] + r.ux * sg * 58, p[1] + r.uy * sg * 58); ctx.stroke() }
+    }
+    ctx.strokeStyle = wxState.groundSnow ? '#4e5359' : '#2c2f3f'; ctx.lineWidth = r.w + 7
     ctx.beginPath(); ctx.moveTo(r.a[0] - r.ux * 30, r.a[1] - r.uy * 30); ctx.lineTo(r.b[0] + r.ux * 30, r.b[1] + r.uy * 30); ctx.stroke()
   }
   if (s > 0.09) drawRunwayMarkings(s)
@@ -333,8 +369,8 @@ function drawMap(t, night, flat) {
     ctx.save(); ctx.translate(sh[0], sh[1]); ctx.fillStyle = `rgb(40 50 60 / ${0.22 * (1 - night)})`
     ctx.fill(paths.building); ctx.fill(paths.hangar); ctx.fill(paths.terminal); ctx.restore()
   }
-  ctx.fillStyle = wxState.groundSnow ? '#f4f6f8' : '#d8d3ca'; ctx.fill(paths.building)
-  ctx.fillStyle = wxState.groundSnow ? '#f1f4f6' : '#c9d1d8'; ctx.fill(paths.hangar)
+  ctx.fillStyle = wxState.groundSnow ? '#f4f6f8' : '#b9afa9'; ctx.fill(paths.building)
+  ctx.fillStyle = wxState.groundSnow ? '#f1f4f6' : '#a8b2ba'; ctx.fill(paths.hangar)
   ctx.fillStyle = wxState.groundSnow ? '#f7f9fa' : '#eef0f1'; ctx.fill(paths.terminal)
   ctx.strokeStyle = 'rgb(70 80 90 / .35)'; ctx.lineWidth = Math.max(0.6, 0.9 / s); ctx.stroke(paths.terminal)
   ctx.restore()
