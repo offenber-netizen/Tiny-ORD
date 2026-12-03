@@ -23,6 +23,7 @@ json.dump({'frames': frames, 'weather': weather, 'routes': routes}, open('previe
 for f in ('app.js', 'sky.js', 'airlines.js', 'view3d.js', 'liveries3d.js', 'aircraft3d.js', 'ord-map.json', 'ord-sim.json', 'favicon.svg'):
     shutil.copy('public/' + f, 'preview/dist/' + f)
 h = open('public/index.html').read()
+h = re.sub(r'<!-- GoatCounter.*?</script>\n', '', h, flags=re.S)   # the preview copy is not counted
 h = re.sub(r'<!doctype html>\s*<html[^>]*>\s*<head>\s*', '', h)
 h = h.replace('</head>', '').replace('<body>', '').replace('</body>', '').replace('</html>', '')
 h = re.sub(r'<meta charset[^>]*>\s*', '', h)
