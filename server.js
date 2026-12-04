@@ -100,6 +100,81 @@ async function gates() {
   return gatesBody
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Event watcher: keeps polling the feed on its own (whenever the server is awake), spots go-arounds and
+// records each one's track so it can be replayed later. Events are kept in DATA_DIR/events.json.
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data')
+const EV_FILE = path.join(DATA_DIR, 'events.json')
+const ELEV = 672                       // field elevation, ft
+const KX = 111320 * Math.cos(ORD.lat * Math.PI / 180), KY = 110574
+const RWYS = JSON.parse(fs.readFileSync(path.join(PUBLIC, 'ord-sim.json'))).runways.map(r => {
+  const dx = r.b[0] - r.a[0], dy = r.b[1] - r.a[1], len = Math.hypot(dx, dy)
+  return { ...r, len, ux: dx / len, uy: dy / len }
+})
+const angDiff = (a, b) => ((a - b + 540) % 360) - 180
+let events = []
+try { events = JSON.parse(fs.readFileSync(EV_FILE, 'utf8')) } catch {}
+let saveT = null
+function saveEvents() {
+  clearTimeout(saveT)
+  saveT = setTimeout(() => { try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(EV_FILE + '.tmp', JSON.stringify(events)); fs.renameSync(EV_FILE + '.tmp', EV_FILE) } catch (e) { console.error('save events', e.message) } }, 2000)
+}
+// runway end a plane is lined up with and descending towards (or just over), if any
+function onFinal(x, y, track, altFt) {
+  let best = null
+  for (const r of RWYS) for (const atA of [true, false]) {
+    const hdg = atA ? r.hdg : (r.hdg + 180) % 360
+    if (Math.abs(angDiff(track, hdg)) > 20) continue
+    const thr = atA ? r.a : r.b, ux = atA ? r.ux : -r.ux, uy = atA ? r.uy : -r.uy
+    const al = (x - thr[0]) * ux + (y - thr[1]) * uy, cr = Math.abs(-(x - thr[0]) * uy + (y - thr[1]) * ux)
+    if (al < -12000 || al > r.len) continue
+    if (cr > 220 + Math.max(0, -al) * .06) continue
+    if (altFt - ELEV > 2500) continue
+    if (!best || cr < best.cr) best = { id: atA ? r.ids[0] : r.ids[1], al, cr }
+  }
+  return best
+}
+const tracks = new Map()                // hex -> { hist: [[t,x,y,altFt,gs,track,vs,ground]], app, groundAt }
+function watch(aircraft, t) {
+  const seen = new Set()
+  for (const a of aircraft) {
+    seen.add(a.hex)
+    const x = (a.lon - ORD.lon) * KX, y = (a.lat - ORD.lat) * KY
+    let s = tracks.get(a.hex)
+    if (!s) tracks.set(a.hex, s = { hist: [], app: null, groundAt: 0 })
+    const ground = a.ground || (a.alt < 75 && a.gs < 60)
+    s.hist.push([t, Math.round(x), Math.round(y), Math.round(a.alt), Math.round(a.gs), Math.round(a.track), Math.round(a.vs), ground ? 1 : 0])
+    while (s.hist.length && t - s.hist[0][0] > 12 * 60e3) s.hist.shift()
+    Object.assign(s, { flight: a.flight, reg: a.reg, type: a.type, seenAt: t })
+    // keep recording events that are still in progress
+    for (const ev of events) if (ev.hex === a.hex && ev.open && t < ev.t + 6 * 60e3) ev.track.push(s.hist.at(-1))
+    if (ground) { s.groundAt = t; s.app = null; continue }
+    const f = onFinal(x, y, a.track, a.alt)
+    // arming: a descending (or level) approach below 1,500 ft above the field, not a fresh departure
+    if (f && a.alt - ELEV < 1500 && a.vs < 250 && t - s.groundAt > 4 * 60e3) {
+      if (!s.app || s.app.id !== f.id) s.app = { id: f.id, minAlt: a.alt, at: t }
+      s.app.minAlt = Math.min(s.app.minAlt, a.alt); s.app.at = t
+    }
+    // trigger: climbing well above the lowest point without having touched down
+    if (s.app && t - s.app.at < 4 * 60e3 && a.alt > s.app.minAlt + 400 && a.vs > 400) {
+      const ev = { id: `${t.toString(36)}-${a.hex}`, kind: 'goaround', t, hex: a.hex, flight: a.flight, reg: a.reg, type: a.type,
+        rwy: s.app.id, lowAgl: Math.max(0, Math.round(s.app.minAlt - ELEV)), track: s.hist.slice(), open: true }
+      events.unshift(ev); if (events.length > 300) events.length = 300
+      console.log('go-around', a.flight || a.hex, s.app.id, ev.lowAgl + ' ft AGL')
+      s.app = null; saveEvents()
+    }
+    if (s.app && t - s.app.at > 4 * 60e3) s.app = null
+  }
+  for (const ev of events) if (ev.open && t > ev.t + 6 * 60e3) { ev.open = false; saveEvents() }
+  for (const [hex, s] of tracks) if (!seen.has(hex) && t - s.seenAt > 10 * 60e3) tracks.delete(hex)
+}
+setInterval(async () => {
+  try { const d = JSON.parse(await live()); if (!d.error && d.now !== watch.last) { watch.last = d.now; watch(d.aircraft, d.now) } } catch (e) { console.error('watch', e.message) }
+}, 4000)
+const watchSince = Date.now()
+if (process.env.TINYORD_TEST) module.exports = { watch, events, RWYS, KX, KY, ORD }
+const eventSummary = ev => ({ id: ev.id, kind: ev.kind, t: ev.t, hex: ev.hex, flight: ev.flight, reg: ev.reg, type: ev.type, rwy: ev.rwy, lowAgl: ev.lowAgl, open: !!ev.open })
+
 // Optional: real CTA Blue Line positions with a free Train Tracker key (CTA_KEY). Without it the page estimates trains from the timetable.
 const CTA_KEY = process.env.CTA_KEY
 
@@ -120,6 +195,8 @@ http.createServer(async (req, res) => {
     if (!CTA_KEY) return json('null')
     return json(await cached('cta', 15e3, `https://lapi.transitchicago.com/api/1.0/ttpositions.aspx?key=${CTA_KEY}&rt=blue&outputType=JSON`))
   }
+  if (url.pathname === '/api/events') return json(JSON.stringify({ now: Date.now(), since: watchSince, events: events.map(eventSummary) }))
+  if ((m = url.pathname.match(/^\/api\/events\/([a-z0-9-]{6,40})$/))) { const ev = events.find(e => e.id === m[1]); return json(ev ? JSON.stringify(ev) : 'null') }
   if (url.pathname === '/api/live') {
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
     return res.end(await live())

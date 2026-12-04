@@ -778,7 +778,58 @@ const ft = v => Math.round(v).toLocaleString('en-US')
 function say(p, who, text, global = true) {
   const e = { t: now(), who, text, hex: p.hex }
   p.log.unshift(e); if (p.log.length > 30) p.log.pop()
-  if (global) { towerLog.unshift(e); if (towerLog.length > 80) towerLog.pop(); renderTower() }
+  if (global) { towerLog.unshift(e); if (towerLog.length > 200) towerLog.pop(); renderTower() }
+}
+// pilot side of the conversation, labelled with the flight number
+function pilot(p, text) { say(p, flightNumber(p.flight) || p.reg || p.hex.toUpperCase(), text) }
+const PHON = ['Alfa', 'Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot', 'Golf', 'Hotel', 'India', 'Juliett', 'Kilo', 'Lima', 'Mike', 'November', 'Oscar', 'Papa', 'Quebec', 'Romeo', 'Sierra', 'Tango', 'Uniform', 'Victor', 'Whiskey', 'X-ray', 'Yankee', 'Zulu']
+const atis = () => PHON[new Date(now()).getUTCHours() % 26]
+const altWords = a => a >= 18000 ? `flight level ${Math.round(a / 100)}` : `${ft(a)}`
+const windWords = () => wxState.windDir === 'VRB' ? 'wind variable' : wxState.windDir == null ? '' : `wind ${String(Math.round(wxState.windDir / 10) * 10 || 360).padStart(3, '0')} at ${wxState.windKt}`
+// runway end with id, for vectoring arrivals onto its extended centreline
+function rwyEnd(id) {
+  for (const r of rwys) { const k = r.ids.indexOf(id); if (k < 0) continue
+    return { thr: k ? r.b : r.a, ux: k ? -r.ux : r.ux, uy: k ? -r.uy : r.uy, hdg: k ? (r.hdg + 180) % 360 : r.hdg } }
+  return null
+}
+// Approach and Tower calls for an arrival, written from where it is now
+function arrivalCalls(p, ph, fin, dist) {
+  const call = (p.flight && spoken(p.flight)) || p.reg
+  if (!call || p.ground || !p.airline || p.shape?.mount === 'rotor') return   // airline arrivals only
+  const exp = busiest('arr') || (fin && fin.id)
+  if (!p.apr && (ph === 'descent' || ph === 'final') && p.alt < 17000 && dist < 75000) {
+    p.apr = 1
+    const next = Math.max(4000, Math.floor((p.alt - 3000) / 1000) * 1000), low = p.alt < 5200
+    pilot(p, `Chicago Approach, ${call}, ${altWords(Math.round(p.alt / 100) * 100)} descending, information ${atis()}.`)
+    say(p, 'Approach', `${call}, Chicago Approach, ${exp ? `expect ILS runway ${exp}, ` : ''}${low ? 'maintain three thousand.' : `descend and maintain ${altWords(next)}.`}`)
+    pilot(p, `${low ? 'Three thousand' : 'Down to ' + altWords(next)}${exp ? `, expect ${exp}` : ''}, ${call}.`)
+    p.aprNext = next
+    if (ph !== 'final') return
+  }
+  if (p.apr === 1 && ph !== 'final' && p.alt < 9500 && dist < 42000 && exp) {
+    const e = rwyEnd(exp); if (!e) return
+    p.apr = 2
+    const ix = e.thr[0] - e.ux * 15000, iy = e.thr[1] - e.uy * 15000
+    let h = Math.round(((Math.atan2(ix - p.x, iy - p.y) * 180 / Math.PI + 360) % 360) / 10) * 10 || 360
+    const dir = angDiff(h, p.track) < 0 ? 'left' : 'right', alt = p.alt > 6000 ? 5000 : p.alt > 4600 ? 4000 : 3000
+    say(p, 'Approach', `${call}, turn ${dir} heading ${String(h).padStart(3, '0')}, descend and maintain ${altWords(alt)}.`)
+    pilot(p, `${dir[0].toUpperCase() + dir.slice(1)} ${String(h).padStart(3, '0')}, down to ${altWords(alt)}, ${call}.`)
+    return
+  }
+  if (ph === 'final' && fin && p.apr && p.apr < 3 && fin.dist > 11000) {
+    p.apr = 3
+    say(p, 'Approach', `${call}, ${Math.round(nm(fin.dist))} miles from the threshold, maintain three thousand until established on the localizer, cleared ILS runway ${fin.id} approach.`)
+    pilot(p, `Three thousand till established, cleared ILS ${fin.id}, ${call}.`)
+    return
+  }
+  if (ph === 'final' && fin && !p.twr && fin.dist < 13000) {
+    const withApproach = !!p.apr
+    p.twr = true; p.apr = 4; p.clearedLand = fin.id
+    if (withApproach) say(p, 'Approach', `${call}, contact O'Hare Tower. Good day.`)
+    pilot(p, `O'Hare Tower, ${call}, ILS ${fin.id}.`)
+    say(p, 'Tower', `${call}, O'Hare Tower, ${windWords() ? windWords() + ', ' : ''}runway ${fin.id}, cleared to land.`)
+    pilot(p, `Cleared to land ${fin.id}, ${call}.`)
+  }
 }
 function runwayEvent(id, kind) {
   runwayEvents.push({ t: now(), id, kind })
@@ -787,7 +838,7 @@ function runwayEvent(id, kind) {
 
 function classify(p) {
   const prevPhase = p.phase
-  const call = spoken(p.flight) || p.reg
+  const call = (p.flight && spoken(p.flight)) || p.reg || 'Unidentified aircraft'
   let ph, text, rwy = null
   const dist = Math.hypot(p.x - CENTER[0], p.y - CENTER[1])
   if (p.ground) {
@@ -812,40 +863,55 @@ function classify(p) {
   } else {
     const fin = p.alt < 7000 && p.vs < 600 ? finalFor(p) : null
     const dep = !fin && p.alt < 9000 && p.vs > 200 ? departureFor(p) : null
-    if (fin) { ph = 'final'; rwy = fin.id; text = `On final for ${fin.id} · ${nm(fin.dist).toFixed(1)} mi out` }
+    if (fin) { ph = 'final'; rwy = fin.id; p.finDist = fin.dist; text = `On final for ${fin.id} · ${nm(fin.dist).toFixed(1)} mi out` }
     else if (dep && dist < 20000) { ph = 'climb'; rwy = dep.id; text = `Departed ${dep.id}, climbing through ${ft(p.alt)} ft` }
     else if (p.vs < -400 && p.alt < 14000) { ph = 'descent'; text = `Descending into Chicago, ${ft(p.alt)} ft` }
     else if (p.vs > 400 && p.alt < 18000) { ph = 'climb'; text = `Climbing out of Chicago, ${ft(p.alt)} ft` }
     else { ph = 'over'; text = p.alt >= 18000 ? `Passing overhead at FL${Math.round(p.alt / 100)}` : `Flying ${compass(p.x, p.y)} of the field at ${ft(p.alt)} ft` }
   }
   p.phase = ph; p.phaseText = text; p.rwy = rwy
+  if (prevPhase && !p.ground) arrivalCalls(p, ph, ph === 'final' ? { id: rwy, dist: p.finDist } : null, dist)
   // ---- story & tower re-enactment ----
   if (!prevPhase) {
     const where = Math.hypot(p.x - CENTER[0], p.y - CENTER[1]) > 2500 ? `${nm(dist).toFixed(0)} mi ${compass(p.x, p.y)} of O'Hare` : 'on the field'
     say(p, 'Spotted', p.ground ? `${text}.` : `${where}, ${ft(p.alt)} ft.`, false)
     if (ph === 'final') {
-      p.clearedLand = rwy
-      if (nm(Math.hypot(p.x - CENTER[0], p.y - CENTER[1])) < 12) say(p, 'Tower', `${call}, runway ${rwy}, cleared to land.`)
+      p.clearedLand = rwy; p.apr = 4
+      if (p.finDist < 13000) { p.twr = true; say(p, 'Tower', `${call}, runway ${rwy}, cleared to land.`) }
     }
     if (ph === 'climb' && rwy && dist < 15000) { p.departLogged = true; runwayEvent(rwy, 'dep'); say(p, 'Departure', `${call}, Chicago Departure, radar contact. Climb and maintain one zero thousand.`) }
     if (ph === 'takeoff') say(p, 'Tower', `${call}, runway ${rwy}, cleared for takeoff.`)
     return
   }
   if (ph === prevPhase && !(ph === 'final' && p.rwy !== p.clearedLand)) return
-  if (ph === 'final' && p.clearedLand !== rwy) {
+  if (ph === 'final' && p.twr && p.clearedLand !== rwy) {   // switched runways after the landing clearance
     p.clearedLand = rwy
-    const w = wxState.windDir === 'VRB' ? 'wind variable' : `wind ${String(Math.round(wxState.windDir / 10) * 10).padStart(3, '0')} at ${wxState.windKt}`
-    say(p, 'Tower', `${call}, ${w}, runway ${rwy}, cleared to land.`)
+    say(p, 'Tower', `${call}, change to runway ${rwy}. ${windWords() ? windWords() + ', ' : ''}runway ${rwy}, cleared to land.`)
+    pilot(p, `Runway ${rwy}, cleared to land, ${call}.`)
   }
   if (ph === 'rollout' && prevPhase !== 'rollout') {
     p.arrived = true; runwayEvent(rwy, 'arr')
     say(p, 'Touchdown', `Landed on ${rwy} at ${Math.round(p.gs + 10)} kt.`, false)
-    say(p, 'Tower', `${call}, welcome to Chicago. Turn right at the next high speed, contact Ground.`)
+    say(p, 'Tower', `${call}, welcome to Chicago. Turn right at the next high speed, contact Ground point eight two.`)
+    pilot(p, `Right at the high speed, over to Ground, ${call}.`)
   }
-  if (prevPhase === 'final' && ph === 'over' && p.alt > 1200 && p.vs > 300) say(p, 'Tower', `${call}, go around. Fly runway heading, climb and maintain three thousand.`)
+  if (prevPhase === 'final' && !p.ground && p.vs > 300 && !p.gaSaid) {
+    p.gaSaid = true; p.goAround = { t: now(), rwy: p.clearedLand || p.lastRwy }
+    pilot(p, `${call}, going around.`)
+    say(p, 'Tower', `${call}, roger, fly runway heading, climb and maintain three thousand, contact Departure.`)
+    pilot(p, `Runway heading, three thousand, over to Departure, ${call}.`)
+    p.apr = 1; p.twr = false
+  }
+  if (ph === 'taxi' && p.arrived && !p.gndIn) {
+    p.gndIn = true
+    const f = schedRecord(p), gate = f && f.gate, t = nearestTerminal(p.x, p.y, 2500)
+    pilot(p, `O'Hare Ground, ${call}, clear of ${p.lastRwy || 'the runway'}${gate ? `, for gate ${gate}` : ''}.`)
+    say(p, 'Ground', `${call}, O'Hare Ground, taxi to ${gate ? 'gate ' + gate : t ? 'the ' + t.name + ' ramp' : 'the ramp'}, monitor ramp control.`)
+    pilot(p, `Taxi to ${gate ? 'gate ' + gate : 'the ramp'}, ${call}.`)
+  }
   if (ph === 'taxi' && prevPhase === 'parked' && !p.arrived) {
     const r = busiest('dep')
-    say(p, 'Ground', `${call}, ${r ? 'runway ' + r + ', ' : ''}taxi via the inner, hold short as published.`)
+    if (call) say(p, 'Ground', `${call}, ${r ? 'runway ' + r + ', ' : ''}taxi via the inner, hold short as published.`)
   }
   if (ph === 'parked' && (prevPhase === 'taxi' || prevPhase === 'rollout') && p.arrived) {
     const t = nearestTerminal(p.x, p.y, 220); say(p, 'Arrived', t ? `Parked at ${t.name}.` : 'Parked on the ramp.', false)
@@ -1154,6 +1220,7 @@ function frame(tp) {
   cam.s = Math.exp(lerp(Math.log(cam.s), Math.log(goal.s), 1 - Math.exp(-dt * 10)))
   const sky = params.get('sky'), night = sky === 'night' ? 1 : sky === 'dusk' ? .55 : sky === 'day' ? 0 : darkness(t)
   for (const p of planes.values()) advance(p, dt, t)
+  stepReplay()
   updatePushes(t)
 
   if (mode3d && v3) {
@@ -1242,7 +1309,10 @@ function drawLabels(t, night) {
     if (n > 60) break
     if (p.ground && p.gs < 3 && zs < .35 && p !== selected && p !== hoverPlane) continue
     const name = p.sched ? fmtFlight(p.sched.arr || p.sched.dep) : p.scenery ? `Gate ${p.gate || ''}` : p.flight || p.reg || p.hex.toUpperCase()
-    const sub = p.sched ? `Gate ${p.gate}` : p.scenery ? (AIRLINES[p.airline]?.name || '') : p.parkedReal ? `Gate ${p.gate || '—'}` : p === selected || p === hoverPlane ? (p.ground ? `${Math.round(p.gs)} kt` : `${ft(p.alt)} ft · ${Math.round(p.gs)} kt`) : ''
+    let sub = p.sched ? `Gate ${p.gate}` : p.scenery ? (AIRLINES[p.airline]?.name || '') : p.parkedReal ? `Gate ${p.gate || '—'}` : p === selected || p === hoverPlane ? (p.ground ? `${Math.round(p.gs)} kt` : `${ft(p.alt)} ft · ${Math.round(p.gs)} kt`) : ''
+    const ga = p.goAround && now() - p.goAround.t < 15 * 60e3
+    if (ga) sub = `↺ Went around${p.goAround.rwy ? ' · ' + p.goAround.rwy : ''}`
+    if (p.replay) sub = `Replay · ${fmtTime(gaRp.at)}`
     const off = mode3d ? 16 : Math.max(p.shape.span * planeScale(p) * cam.s * .55, 9) + 4
     const [px0, py0] = projPlane(p), X = px0 + off, Y = py0 - off * .35
     ctx.font = '600 11px Figtree'
@@ -1253,10 +1323,10 @@ function drawLabels(t, night) {
     boxes.push(box); n++
     ctx.fillStyle = night > .5 ? 'rgba(14,20,30,.9)' : 'rgba(255,255,255,.9)'
     ctx.beginPath(); ctx.roundRect(...box, 5); ctx.fill()
-    if (p === selected) { ctx.strokeStyle = 'rgba(65,182,230,.9)'; ctx.lineWidth = 1.5; ctx.stroke() }
+    if (p === selected || ga) { ctx.strokeStyle = ga ? 'rgba(229,72,77,.95)' : 'rgba(65,182,230,.9)'; ctx.lineWidth = 1.5; ctx.stroke() }
     ctx.fillStyle = night > .5 ? '#eef3f7' : '#18212b'; ctx.font = '600 11px Figtree'
     ctx.fillText(name, X + 5, sub ? Y - 6 : Y + .5)
-    if (sub) { ctx.font = '500 10px Figtree'; ctx.fillStyle = night > .5 ? '#a9b6c1' : '#5b6670'; ctx.fillText(sub, X + 5, Y + 7) }
+    if (sub) { ctx.font = '500 10px Figtree'; ctx.fillStyle = ga ? '#e5484d' : night > .5 ? '#a9b6c1' : '#5b6670'; ctx.fillText(sub, X + 5, Y + 7) }
   }
 }
 
@@ -1270,6 +1340,7 @@ function show(name) {
   if (name === 'collection') renderCollection()
   if (name === 'tower') renderTower()
   if (name === 'board') renderBoard()
+  if (name === 'events') renderEvents()
   if (name === 'flow') renderFlow()
 }
 document.querySelectorAll('[data-go]').forEach(b => b.onclick = () => show(b.dataset.go))
@@ -1308,10 +1379,11 @@ function renderFlow() {
     return `<div class="rwy"><span class="id">${esc(id)}</span><span class="use">${bits}</span><span style="margin-left:auto">${tags.join(' ')}</span></div>`
   }).join('') : '<p class="note">Watching for the first landings and takeoffs…</p>'
 }
+const ATC_WHO = new Set(['Tower', 'Ground', 'Approach', 'Departure'])
 function renderTower() {
   $('tower-meta').textContent = towerLog.length ? fmtTime(towerLog[0].t) : ''
   if (page !== 'tower') return
-  $('tower-log').innerHTML = towerLog.slice(0, 50).map(e => `<li class="${e.who === 'Tower' || e.who === 'Ground' ? 'atc' : ''}"><time>${fmtTime(e.t)}</time><span class="who">${esc(e.who)}</span> ${esc(e.text)}</li>`).join('') || '<li class="note">Quiet so far. Calls appear as planes land, taxi and depart.</li>'
+  $('tower-log').innerHTML = towerLog.slice(0, 120).map(e => `<li class="${ATC_WHO.has(e.who) ? 'atc' : ''}"><time>${fmtTime(e.t)}</time><span class="who">${esc(e.who)}</span> ${esc(e.text)}</li>`).join('') || '<li class="note">Quiet so far. Calls appear as planes land, taxi and depart.</li>'
 }
 function renderBoard() {
   if (page !== 'board') return
@@ -1343,7 +1415,93 @@ function select(p, fly) {
   show('plane'); renderPlane(true)
   loadPhoto(p)
 }
-function deselect() { selected = null; following = false; if (page === 'plane') show('airport') }
+function deselect() { const was = selected; selected = null; following = false; if (page === 'plane') show('airport'); if (was && was.replay) stopReplay() }
+
+// ---------------------------------------------------------------------------
+// Go-arounds: the server watches every approach and records the ones that climb away instead of landing.
+// ---------------------------------------------------------------------------
+let gaEvents = [], gaSince = 0, gaFirst = true
+const gaSeen = new Set()
+async function pollEvents() {
+  try {
+    const d = await api('/api/events')
+    if (d && d.events) {
+      gaEvents = d.events; gaSince = d.since
+      for (const e of gaEvents) {
+        if (gaSeen.has(e.id)) continue
+        gaSeen.add(e.id)
+        const p = planes.get(e.hex)
+        if (now() - e.t < 20 * 60e3 && p) p.goAround = { t: e.t, rwy: e.rwy, id: e.id }
+        if (!gaFirst && now() - e.t < 15 * 60e3) { toast(`↺ ${flightNumber(e.flight) || e.reg || e.hex.toUpperCase()} went around on ${e.rwy}`); badge('goaround') }
+      }
+      gaFirst = false
+      const today = gaEvents.filter(e => now() - e.t < 24 * 3600e3).length
+      $('ev-meta').textContent = gaEvents.length ? `${today} today` : ''
+      if (page === 'events') renderEvents()
+    }
+  } catch (e) { console.warn('events', e) }
+  setTimeout(pollEvents, 20000)
+}
+function renderEvents() {
+  if (page !== 'events') return
+  const day = t => new Date(t).toLocaleDateString('en-US', { timeZone: 'America/Chicago', month: 'short', day: 'numeric' })
+  $('ev-note').textContent = `Planes that came down to land, then climbed away instead. Recorded by the Tiny ORD server${gaSince ? ' since ' + day(gaSince) + ', ' + fmtTime(gaSince) : ''}; tap Replay to watch one again.`
+  $('ev-list').innerHTML = gaEvents.length ? gaEvents.map(e => `<li><span><span class="ga">↺</span> <b>${esc(flightNumber(e.flight) || e.reg || e.hex.toUpperCase())}</b> <span class="note">${esc(e.type || '')} · runway ${esc(e.rwy)} · lowest ${ft(e.lowAgl)} ft<br />${day(e.t)}, ${fmtTime(e.t)}${e.open ? ' · still recording' : ''}</span></span><span class="right"><button class="rp" data-ev="${esc(e.id)}">Replay</button></span></li>`).join('')
+    : '<li class="note">No go-arounds recorded yet. They are rare: most days see a handful at O\'Hare.</li>'
+  for (const b of $('ev-list').querySelectorAll('[data-ev]')) b.onclick = () => startReplay(b.dataset.ev)
+}
+
+// Replay: a ghost plane flies the recorded track, with play/pause, scrubbing and speed
+const gaRp = { ev: null, p: null, t0: 0, t1: 0, at: 0, playing: false, speed: 4 }
+async function startReplay(id) {
+  const ev = await api('/api/events/' + id)
+  if (!ev || !ev.track || ev.track.length < 2) { toast('That recording is no longer available.'); return }
+  stopReplay()
+  const tr = ev.track
+  Object.assign(gaRp, { ev, t0: tr[0][0], t1: tr.at(-1)[0], at: Math.max(tr[0][0], ev.t - 150e3), playing: true })
+  const p = { hex: 'rp_' + ev.id, flight: ev.flight, reg: ev.reg, type: ev.type, replay: true, hist: [], first: now(), squawk: '', cat: '',
+    log: [{ t: ev.t, who: 'Go-around', text: `Came down to ${ft(ev.lowAgl)} ft above the field on runway ${ev.rwy}, then climbed away.` }] }
+  p.shape = shapeOf(ev.type); p.liv = liveryOf(ev.flight); p.airline = airlineOf(ev.flight)
+  gaRp.p = p; placeReplay(true)
+  planes.set(p.hex, p)
+  $('rp-title').textContent = `↺ ${flightNumber(ev.flight) || ev.reg || ev.hex.toUpperCase()} · runway ${ev.rwy}`
+  $('replay').classList.add('on'); $('rp-play').textContent = '❚❚'
+  select(p, true)
+  goal.s = mode3d ? 0.3 : Math.max(goal.s, 0.35)   // wide enough to see the runway
+}
+function stopReplay() {
+  if (!gaRp.p) return
+  const p = gaRp.p; gaRp.p = null; planes.delete(p.hex)
+  if (selected === p) { selected = null; following = false; if (page === 'plane') show('events') }
+  $('replay').classList.remove('on')
+}
+function placeReplay(snap) {
+  const p = gaRp.p, tr = gaRp.ev.track
+  let i = tr.findIndex(q => q[0] > gaRp.at); if (i < 0) i = tr.length - 1; if (i < 1) i = 1
+  const a = tr[i - 1], b = tr[i], k = Math.max(0, Math.min(1, (gaRp.at - a[0]) / Math.max(1, b[0] - a[0])))
+  const L = (u, v) => u + (v - u) * k
+  const x = L(a[1], b[1]), y = L(a[2], b[2]), alt = L(a[3], b[3]), hdg = a[5] + angDiff(b[5], a[5]) * k
+  Object.assign(p, { x, y, alt, gs: L(a[4], b[4]), vs: L(a[6], b[6]), track: hdg, ground: !!(k < .5 ? a[7] : b[7]), t: now(), last: now() })
+  p.dx = x; p.dy = y; p.dalt = alt; p.dh = hdg
+  p.hist = tr.filter(q => q[0] <= gaRp.at).map(q => [q[1], q[2], q[3]])
+  const e = gaRp.ev, before = gaRp.at < e.t
+  p.phase = p.ground ? 'rollout' : before ? 'final' : 'climb'
+  p.phaseText = `Replay of ${fmtTime(e.t)} · ${p.ground ? 'on the ground' : ft(p.alt) + ' ft'} · ${Math.round(p.gs)} kt`
+  if (snap) { p.dx = x; p.dy = y }
+}
+function stepReplay() {
+  if (!gaRp.p) return
+  const wall = performance.now(), dt = Math.min(1, (wall - (gaRp.wall || wall)) / 1000); gaRp.wall = wall   // real time, not frame time
+  if (gaRp.playing) { gaRp.at = Math.min(gaRp.t1, gaRp.at + dt * 1000 * gaRp.speed); if (gaRp.at >= gaRp.t1) { gaRp.playing = false; $('rp-play').textContent = '▶' } }
+  placeReplay()
+  const sc = $('rp-scrub'); if (document.activeElement !== sc) sc.value = Math.round((gaRp.at - gaRp.t0) / Math.max(1, gaRp.t1 - gaRp.t0) * 1000)
+  const rel = Math.round((gaRp.at - gaRp.ev.t) / 1000), m = Math.floor(Math.abs(rel) / 60), s = String(Math.abs(rel) % 60).padStart(2, '0')
+  $('rp-time').textContent = `${fmtTime(gaRp.at)} · ${rel < 0 ? '−' : '+'}${m}:${s} from the go-around`
+}
+$('rp-play').onclick = () => { if (!gaRp.p) return; if (gaRp.at >= gaRp.t1) gaRp.at = gaRp.t0; gaRp.playing = !gaRp.playing; $('rp-play').textContent = gaRp.playing ? '❚❚' : '▶' }
+$('rp-scrub').oninput = e => { if (gaRp.p) gaRp.at = gaRp.t0 + (gaRp.t1 - gaRp.t0) * e.target.value / 1000 }
+$('rp-speed').onclick = () => { gaRp.speed = { 1: 2, 2: 4, 4: 8, 8: 1 }[gaRp.speed]; $('rp-speed').textContent = gaRp.speed + '×' }
+$('rp-close').onclick = () => stopReplay()
 $('p-follow').onclick = () => { following = !following; $('p-follow').setAttribute('aria-pressed', String(following)) }
 async function loadPhoto(p) {
   const el = $('plane-photo'); el.classList.remove('has'); el.style.backgroundImage = ''
@@ -1459,7 +1617,7 @@ const BADGES = {
   heavy: ['Queen of the Skies', 'Spotted a four-engine jet'], cargo: ['Night freight', 'Spotted a cargo airline'], intl: ['Worldly', 'Five international airlines'],
   hub: ['Hometown hubs', 'United and American, both'], night: ['Night owl', 'Visited after dark'], snow: ['Lake effect', 'Saw it snow on O\'Hare'],
   dino: ['Brachiosaurus', 'Found the dinosaur in Terminal 1'], neon: ['The Sky\'s the Limit', 'Found the neon tunnel'], blue: ['Blue Line', 'Clicked a Blue Line train'],
-  ats: ['People mover', 'Found the airport train'], sock: ['Which way?', 'Checked the windsock'], squawk: ['Mayday', 'Saw an emergency squawk'],
+  ats: ['People mover', 'Found the airport train'], sock: ['Which way?', 'Checked the windsock'], squawk: ['Mayday', 'Saw an emergency squawk'], goaround: ['Go around!', 'Saw a plane go around'],
   heli: ['Rotorcraft', 'Spotted a helicopter'], tv: ['Couch potato', 'Watched TV mode'], konami: ['Four stars', 'Entered the code'],
   pizza: ['Tourist', 'Searched for food'], orchard: ['Orchard Field', 'Asked about the code'], ten: ['Spotter', 'Collected ten airlines'],
 }
@@ -1647,7 +1805,7 @@ setInterval(tick, 5000)
   goal.s = fitScale
   requestAnimationFrame(frame)
   await Promise.race([Promise.all([poll(), pollWeather()]), new Promise(r => setTimeout(r, 4000))])
-  pumpRoutes(); pollGates()
+  pumpRoutes(); pollGates(); pollEvents()
   pollCTA()
   started = true
   if (PREVIEW) document.querySelector('.intro').textContent = 'Preview: this replays a few minutes of real O\'Hare traffic on a loop. The full site runs live, with routes, photos and weather updating as you watch.'

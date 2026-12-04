@@ -162,6 +162,17 @@ body.night-cover #cover div { color: #e7edf2; } body.night-cover #cover p { colo
   #clock { right: 8px; top: 8px; }
   #tv-caption b { font-size: 26px; }
 }
+/* go-arounds */
+.ev-list li { align-items: center; }
+.ev-list .ga { color: #e5484d; font-weight: 700; }
+.ev-list .rp { border: 0; background: var(--accent); color: #fff; font: inherit; font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 99px; cursor: pointer; }
+#replay { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); width: min(520px, calc(100vw - 24px)); background: var(--card); box-shadow: var(--shadow); border-radius: 14px; padding: 10px 12px; z-index: 6; display: none; backdrop-filter: blur(10px); color: var(--ink); }
+#replay.on { display: block; }
+#replay .rp-top { display: flex; align-items: center; gap: 10px; font-size: 13px; margin-bottom: 6px; }
+#replay .rp-top span { color: var(--soft); font-variant-numeric: tabular-nums; margin-left: auto; }
+#replay .rp-row { display: flex; align-items: center; gap: 10px; }
+#replay input { flex: 1; accent-color: #e5484d; }
+#replay button { border: 0; background: var(--chip); color: var(--ink); border-radius: 8px; min-width: 34px; height: 30px; cursor: pointer; font: inherit; font-size: 12px; font-weight: 700; }
 </style>
 </head>
 <body>
@@ -185,6 +196,7 @@ body.night-cover #cover div { color: #e7edf2; } body.night-cover #cover p { colo
       </div>
       <button class="row-btn" data-go="flow">Runways in use <span class="meta" id="flow-meta"></span></button>
       <button class="row-btn" data-go="tower">Tower <span class="meta" id="tower-meta"></span></button>
+      <button class="row-btn" data-go="events">Go-arounds <span class="meta" id="ev-meta"></span></button>
       <button class="row-btn" data-go="board">Arrivals &amp; departures</button>
       <button class="row-btn" data-go="collection">Collection <span class="meta" id="coll-meta"></span></button>
       <button class="row-btn" id="tv-open">TV mode</button>
@@ -207,6 +219,14 @@ body.night-cover #cover div { color: #e7edf2; } body.night-cover #cover p { colo
     <div class="body">
       <p class="note">A re-enactment, not a recording: these calls are written from what the planes are really doing right now.</p>
       <ol class="log" id="tower-log"></ol>
+    </div>
+  </section>
+
+  <section class="page" id="page-events">
+    <div class="head"><button class="icon back" aria-label="Back"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="11.5 15.25 5.25 9 11.5 2.75"/></svg></button><h2>Go-arounds</h2></div>
+    <div class="body">
+      <p class="note" id="ev-note">Planes that came down to land, then climbed away instead. Each one is recorded so you can replay it.</p>
+      <ul class="list ev-list" id="ev-list"></ul>
     </div>
   </section>
 
@@ -288,6 +308,10 @@ body.night-cover #cover div { color: #e7edf2; } body.night-cover #cover p { colo
 <div id="tv-caption"><b id="tv-title"></b><span id="tv-sub"></span></div>
 <button id="tv-exit">Exit TV mode</button>
 <div id="toast" role="status"></div>
+<div id="replay" aria-label="Replay controls">
+  <div class="rp-top"><b id="rp-title">Replay</b><span id="rp-time"></span><button id="rp-close" aria-label="Close replay">✕</button></div>
+  <div class="rp-row"><button id="rp-play" aria-label="Pause">❚❚</button><input id="rp-scrub" type="range" min="0" max="1000" value="0" aria-label="Replay position" /><button id="rp-speed" aria-label="Replay speed">4×</button></div>
+</div>
 <div id="cover"><div><h1>Tiny <span class="star">✶</span>ORD</h1><p>Clearing O'Hare for arrival…</p><div class="bars"><i></i><i></i><i></i></div></div></div>
 <script>
   // Dark loading cover at night, so the page doesn't flash white before a night map.
