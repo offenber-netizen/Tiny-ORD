@@ -9,7 +9,7 @@ const PORT = process.env.PORT || 8080
 const ORD = { lat: 41.9786, lon: -87.9048 }
 const FEED = `https://opendata.adsb.fi/api/v2/lat/${ORD.lat}/lon/${ORD.lon}/dist/25`
 const PUBLIC = path.join(__dirname, 'public')
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.json': 'application/json', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml', '.webp': 'image/webp' }
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.json': 'application/json', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.txt': 'text/plain; charset=utf-8', '.xml': 'application/xml' }
 
 let cache = { at: 0, body: null }, inflight = null
 const lastSeen = new Map(), parked = new Map()
