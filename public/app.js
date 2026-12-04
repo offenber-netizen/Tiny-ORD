@@ -12,7 +12,8 @@ const params = new URLSearchParams(location.search)
 const KX = 111320 * Math.cos(ORD.lat * Math.PI / 180), KY = 110574
 const toXY = (lat, lon) => [(lon - ORD.lon) * KX, (lat - ORD.lat) * KY]
 const CENTER = [0, -60]          // middle of the airfield in metres from the reference point
-const R = 3450                   // radius of the clear "island" before the clouds take over
+const R = 3450                   // radius of the airfield detail
+const RC = R * 2.35              // radius of the surrounding city before the clouds take over
 const FT = 0.3048, KT = 0.514444
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v))
 const lerp = (a, b, t) => a + (b - a) * t
@@ -82,7 +83,7 @@ function screenTransform(c = ctx) { c.setTransform(DPR, 0, 0, DPR, 0, 0) }
 // ---------------------------------------------------------------------------
 // Data
 // ---------------------------------------------------------------------------
-let MAP = null, SIM = null, paths = {}, lights = {}, rwys = []
+let MAP = null, SIM = null, paths = {}, lights = {}, rwys = [], CITY = null, cpaths = null
 let weather = null, wxState = { snow: 0, rain: 0, fog: 0, cover: 0.3, ceiling: 99999, windDir: 270, windKt: 8, gust: 0, temp: 10, desc: '', groundSnow: false }
 const planes = new Map()
 let clockSkew = 0
@@ -131,7 +132,57 @@ function grassPattern(c) {
   return pat
 }
 
+// leafy suburban canopy: clumps of tree crowns with a lit side, tiled in world space (1 px = 1 m)
+const treePats = new WeakMap()
+let treeTiles = {}
+function treePattern(c, col) {
+  if (!treeTiles[col]) {
+    const N = 256, cv = document.createElement('canvas'); cv.width = cv.height = N
+    const g = cv.getContext('2d'), r = rnd(23)
+    const wrap = (x, y, f) => { for (const dx of [-N, 0, N]) for (const dy of [-N, 0, N]) f(x + dx, y + dy) }
+    for (let i = 0; i < 260; i++) {
+      const x = r() * N, y = r() * N, rad = 2.5 + r() * 5
+      wrap(x, y, (X, Y) => {
+        g.fillStyle = 'rgba(15,25,10,.35)'; g.beginPath(); g.arc(X + rad * .35, Y + rad * .35, rad, 0, 7); g.fill()
+        g.fillStyle = col; g.beginPath(); g.arc(X, Y, rad, 0, 7); g.fill()
+        g.fillStyle = 'rgba(190,210,140,.14)'; g.beginPath(); g.arc(X - rad * .3, Y - rad * .3, rad * .55, 0, 7); g.fill()
+      })
+    }
+    treeTiles[col] = cv
+  }
+  const key = col; let m = treePats.get(c); if (!m) treePats.set(c, m = {})
+  if (!m[key]) { m[key] = c.createPattern(treeTiles[col], 'repeat') }
+  return m[key]
+}
 function poly(p) { const q = new Path2D(); q.moveTo(p[0][0], p[0][1]); for (let i = 1; i < p.length; i++) q.lineTo(p[i][0], p[i][1]); return q }
+// The neighbourhoods around the airport (city-map.json, flat [x,y,x,y...] arrays), loaded after the airfield
+function cpoly(a, o = 0, close) { const q = new Path2D(); q.moveTo(a[o], a[o + 1]); for (let i = o + 2; i < a.length; i += 2) q.lineTo(a[i], a[i + 1]); if (close) q.closePath(); return q }
+function buildCity() {
+  const C = CITY, P = (k, close) => { const p = new Path2D(); for (const a of C[k]) p.addPath(cpoly(a, 0, close)); return p }
+  cpaths = {}
+  for (const k of ['res', 'ind', 'park', 'wood', 'golf', 'cem', 'water', 'parking']) cpaths[k] = P(k, true)
+  for (const k of ['road', 'art', 'major', 'river']) cpaths[k] = P(k)
+  cpaths.rail = new Path2D(); for (const a of C.rail) if (!a[0]) cpaths.rail.addPath(cpoly(a, 1))
+  cpaths.bld = new Path2D(); cpaths.bigBld = new Path2D()
+  for (const a of C.bld) cpaths.bld.addPath(cpoly(a, 1, true))
+  // street lights: denser on the arterials, skipping roads the airfield map already lights
+  const r = rnd(31), far = (x, y) => (x - CENTER[0]) ** 2 + (y - CENTER[1]) ** 2 > (R * 1.3) ** 2
+  const L = lights.city = []
+  const walk = (a, o, step, f) => { let acc = step * r(); for (let i = o + 2; i < a.length; i += 2) { const x1 = a[i - 2], y1 = a[i - 1], dx = a[i] - x1, dy = a[i + 1] - y1, l = Math.hypot(dx, dy); for (; acc < l; acc += step) f(x1 + dx * acc / l, y1 + dy * acc / l); acc -= l } }
+  for (const a of C.major) walk(a, 0, 75, (x, y) => far(x, y) && L.push([x, y, 1]))
+  for (const a of C.art) walk(a, 0, 70, (x, y) => L.push([x, y, 1]))
+  for (const a of C.road) walk(a, 0, 110, (x, y) => L.push([x, y, 0]))
+  for (const a of C.parking) walk(a, 0, 120, (x, y) => L.push([x, y, 1]))
+  for (const a of C.bld) if (r() < .5) { const i = 1 + 2 * ((r() * (a.length - 1) / 2) | 0); L.push([a[i], a[i + 1], 2]) }
+  // more traffic on the expressways out in the suburbs
+  for (const a of C.major) {
+    const p = []; for (let i = 0; i < a.length; i += 2) p.push([a[i], a[i + 1]])
+    if (p.every(([x, y]) => !far(x, y))) continue
+    let len = 0; for (let i = 1; i < p.length; i++) len += Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1])
+    if (len < 300) continue
+    for (let i = 0, n = Math.round(len / 160); i < n; i++) cars.push({ p, L: len, s0: r() * len, v: 24 + r() * 10, c: ['#c8ccd0', '#2f3338', '#8e1b1b', '#e5e7e9', '#3b4f6b', '#6b6f73'][(r() * 6) | 0] })
+  }
+}
 function buildPaths() {
   const P = k => { const p = new Path2D(); for (const f of MAP[k]) p.addPath(poly(f.p)); return p }
   const closed = k => { const p = new Path2D(); for (const f of MAP[k]) { const q = poly(f.p); q.closePath(); p.addPath(q) } return p }
@@ -254,14 +305,14 @@ function dot(img, x, y, px) { ctx.drawImage(img, sx(x) - px / 2, sy(y) - px / 2,
 // Clouds
 // ---------------------------------------------------------------------------
 let cloudCanvas = null, cloudKey = ''
-const R2 = R * 2.6
+const R2 = RC * 1.7
 function buildClouds() {
   const key = Math.round(wxState.cover * 4) + ':' + (wxState.fog > .3)
   if (key === cloudKey) return
   cloudKey = key
   const N = 1400, c = document.createElement('canvas'); c.width = c.height = N
   const g = c.getContext('2d'), k = N / (2 * R2)
-  const inner = R * (1.0 - wxState.cover * .12 - (wxState.fog > .3 ? .08 : 0))
+  const inner = RC * (1.0 - wxState.cover * .08 - (wxState.fog > .3 ? .06 : 0))
   g.translate(N / 2, N / 2)
   const r = rnd(42)
   const blob = (x, y, rad, col) => { const gr = g.createRadialGradient(x, y, 0, x, y, rad); gr.addColorStop(0, col); gr.addColorStop(1, col.replace(/[\d.]+\)$/, '0)')); g.fillStyle = gr; g.beginPath(); g.arc(x, y, rad, 0, 7); g.fill() }
@@ -271,7 +322,7 @@ function buildClouds() {
   g.fillStyle = wall; g.fillRect(-N / 2, -N / 2, N, N)
   for (let i = 0; i < 1600; i++) {
     const a = r() * Math.PI * 2, t = Math.pow(r(), .8), d = inner * (0.9 + t * 0.7)
-    const x = Math.cos(a) * d * k, y = Math.sin(a) * d * k, rad = (220 + r() * 520) * k * (0.6 + t)
+    const x = Math.cos(a) * d * k, y = Math.sin(a) * d * k, rad = (300 + r() * 700) * k * (0.6 + t)
     blob(x + rad * .2, y + rad * .25, rad * 1.05, 'rgba(130,142,154,0.22)')
     blob(x, y, rad, `rgba(${238 + r() * 14 | 0},${241 + r() * 12 | 0},${244 + r() * 10 | 0},${0.5 + t * 0.45})`)
   }
@@ -315,8 +366,9 @@ function drawMap(t, night, flat) {
   const s = cam.s
   worldTransform()
   ctx.save()
-  ctx.beginPath(); ctx.arc(CENTER[0], CENTER[1], R * 1.45, 0, 7); ctx.clip()
-  ctx.fillStyle = pal.land; ctx.fillRect(-R * 2, -R * 2, R * 4, R * 4)
+  ctx.beginPath(); ctx.arc(CENTER[0], CENTER[1], RC * 1.05, 0, 7); ctx.clip()
+  ctx.fillStyle = pal.land; ctx.fillRect(-RC * 1.2, -RC * 1.2, RC * 2.4, RC * 2.4)
+  if (cpaths) drawCity(s, pal, flat)
   ctx.fillStyle = pal.grass; ctx.fill(paths.green)
   if (!wxState.groundSnow) { ctx.fillStyle = grassPattern(ctx); ctx.fill(paths.green) }
   if (s > .25 && !wxState.groundSnow) {        // mowing stripes, running east-west like the runways
@@ -375,6 +427,35 @@ function drawMap(t, night, flat) {
   ctx.strokeStyle = 'rgb(70 80 90 / .35)'; ctx.lineWidth = Math.max(0.6, 0.9 / s); ctx.stroke(paths.terminal)
   ctx.restore()
 }
+function drawCity(s, pal, flat) {
+  const snow = wxState.groundSnow, C = cpaths
+  if (snow) { ctx.fillStyle = 'rgb(255 255 255 / .35)'; ctx.fill(C.res) }
+  else { ctx.fillStyle = pal.grass; ctx.globalAlpha = .55; ctx.fill(C.res); ctx.globalAlpha = 1; ctx.fillStyle = treePattern(ctx, pal.tree); ctx.fill(C.res) }   // leafy suburbs
+  ctx.fillStyle = snow ? 'rgb(200 205 212 / .4)' : 'rgb(118 114 128 / .55)'; ctx.fill(C.ind)       // warehouses and offices
+  ctx.fillStyle = pal.grass; ctx.fill(C.park); ctx.fill(C.golf)
+  ctx.fillStyle = pal.field; ctx.fill(C.cem)
+  if (!snow) { ctx.fillStyle = grassPattern(ctx); ctx.fill(C.park); ctx.fill(C.golf); ctx.fill(C.cem) }
+  ctx.fillStyle = pal.tree; ctx.fill(C.wood); if (!snow) { ctx.fillStyle = treePattern(ctx, pal.tree); ctx.fill(C.wood) }
+  if (!snow) { ctx.fillStyle = 'rgb(20 40 15 / .25)'; ctx.fill(C.cem) }
+  ctx.fillStyle = snow ? '#cfdbe3' : '#24485f'; ctx.fill(C.water)
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round'
+  ctx.strokeStyle = snow ? '#b9c9d4' : '#24485f'; ctx.lineWidth = Math.max(14, 1.4 / s); ctx.stroke(C.river)
+  ctx.fillStyle = snow ? '#d5dadd' : '#5d5560'; ctx.fill(C.parking)
+  ctx.fillStyle = snow ? '#eef1f3' : '#a99f9a'; ctx.fill(C.bld)      // flat roofs; tall ones are raised in 3D
+  if (!flat) {
+    const sh = shadowVec(8)
+    if (sh && s > .12) { ctx.save(); ctx.translate(sh[0], sh[1]); ctx.fillStyle = 'rgb(40 50 60 / .18)'; ctx.fill(C.bld); ctx.restore(); ctx.fillStyle = snow ? '#eef1f3' : '#a99f9a'; ctx.fill(C.bld) }
+  }
+  ctx.strokeStyle = snow ? '#c7ccd0' : '#4c4652'; ctx.lineWidth = Math.max(8, .9 / s); ctx.stroke(C.road)
+  ctx.lineWidth = Math.max(13, 1.3 / s); ctx.stroke(C.art)
+  ctx.strokeStyle = '#2e2a33'; ctx.lineWidth = Math.max(18, 2.4 / s); ctx.stroke(C.major)
+  ctx.strokeStyle = snow ? '#d9dde0' : '#4a4450'; ctx.lineWidth = Math.max(13, 1.6 / s); ctx.stroke(C.major)
+  ctx.strokeStyle = '#7d8187'; ctx.lineWidth = Math.max(3, 1 / s); ctx.stroke(C.rail)
+  if (BLUE) {      // the Blue Line in the expressway median, east of the airport
+    if (!C.blue) { C.blue = new Path2D(); const P0 = BLUE.path; pathAt(P0, 0); let on = false; P0.forEach((p, i) => { if (P0._cum[i] < BLUE.s[1] - 300) return; on ? C.blue.lineTo(p[0], p[1]) : C.blue.moveTo(p[0], p[1]); on = true }) }
+    ctx.strokeStyle = '#7d8187'; ctx.lineWidth = Math.max(9, 1.4 / s); ctx.stroke(C.blue)
+  }
+}
 function drawRunwayMarkings(s) {
   for (const r of rwys) {
     const ends = [[r.a, r.hdg, r.ids[0]], [r.b, (r.hdg + 180) % 360, r.ids[1]]]
@@ -416,7 +497,8 @@ function shadowVec(h) {
 }
 
 // Paints the flat airfield (no buildings) into a canvas for the 3D view's ground texture.
-function paintGround(c, cx, cy, E, detail) { return prof(detail ? 'paintDetail' : 'paintGround', () => paintGround_(c, cx, cy, E, detail)) }
+// mode: true = close-up detail patch, 'city' = the wide low-resolution layer under everything
+function paintGround(c, cx, cy, E, detail) { return prof(detail === true ? 'paintDetail' : 'paintGround', () => paintGround_(c, cx, cy, E, detail)) }
 function paintGround_(c, cx, cy, E, detail) {
   const save = { ctx, W, H, DPR, x: cam.x, y: cam.y, s: cam.s }
   ctx = c.getContext('2d'); W = H = c.width; DPR = 1; cam.x = cx; cam.y = cy; cam.s = c.width / (2 * E)
@@ -424,9 +506,10 @@ function paintGround_(c, cx, cy, E, detail) {
   ctx.fillStyle = (wxState.groundSnow ? SNOW : PALETTE[season]).land; ctx.fillRect(0, 0, W, H)
   drawMap(now(), 0, true)
   ctx.setTransform(1, 0, 0, 1, 0, 0)
-  if (!detail) {
-    // fade the outer edge to transparent so the ground melts into the cloud deck beneath it
-    const g = ctx.createRadialGradient(W / 2, H / 2, W / 2 * (R * 1.12 / E), W / 2, H / 2, W / 2 * .98)
+  if (detail !== true) {
+    // fade the outer edge to transparent: the airfield layer melts into the city layer, the city into the clouds
+    const r0 = detail === 'city' ? RC * .97 : R * 1.22, r1 = detail === 'city' ? E * .99 : E * .97
+    const g = ctx.createRadialGradient(W / 2, H / 2, W / 2 * (r0 / E), W / 2, H / 2, W / 2 * (r1 / E))
     g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,1)')
     ctx.globalCompositeOperation = 'destination-out'; ctx.fillStyle = g; ctx.fillRect(0, 0, W, H); ctx.globalCompositeOperation = 'source-over'
   }
@@ -450,6 +533,7 @@ function drawLights(t, night, active) {
   ctx.globalAlpha = base * .45
   for (const [x, y, a] of lights.window) if (vis(x, y)) dot(xmas && a < .35 ? (a < .17 ? GL.xmasR : GL.xmasG) : (a < .7 ? GL.warm : GL.cool), x, y, Math.min(z, 4.5) * (.7 + a * .5))
   for (const [x, y] of lights.road) if (vis(x, y)) dot(GL.sodium, x, y, z * 1.6)
+  if (lights.city) { const st = s < .05 ? 3 : s < .1 ? 2 : 1; const cl = lights.city; for (let i = 0; i < cl.length; i += st) { const [x, y, k] = cl[i]; if (vis(x, y)) dot(k === 2 ? GL.warm : GL.sodium, x, y, z * (k === 1 ? 1.4 : 1.1)) } }
   ctx.globalAlpha = base * .35
   for (const [x, y] of lights.flood) if (vis(x, y)) dot(GL.sodium, x, y, clamp(s * 70, 5, 34))
   ctx.globalAlpha = base
@@ -576,7 +660,63 @@ async function pollCTA() {
     setTimeout(pollCTA, 15000)
   } catch {}
 }
+// CTA's published Blue Line timetable (blue-schedule.json): every trip's times at O'Hare, Rosemont,
+// Cumberland, Harlem and Jefferson Park. Trains run along the real track between those times.
+let BLUE = null
+async function loadBlue() {
+  try {
+    const b = await fetch('blue-schedule.json').then(r => r.json())
+    const path = b.path; pathAt(path, 0)
+    const Lp = path._len, end = path[path.length - 1]
+    b.s = b.stations.map((p, i) => { const pr = projectOnto(path, p[0], p[1]); return pr.d < 400 ? pr.s : Lp + Math.hypot(p[0] - end[0], p[1] - end[1]) })
+    b.s[0] = 0
+    BLUE = b; SIM.blue = path; SIM.blueStops = b.names.slice(0, 2).map((n, i) => [n, b.s[i]])
+  } catch (e) { console.warn('blue line timetable', e) }
+}
+function blueServices(ymd, dow) {      // dow: 0 = Monday
+  const on = new Set()
+  for (const [id, c] of Object.entries(BLUE.cal)) if (c[dow] && ymd >= c[7] && ymd <= c[8]) on.add(id)
+  for (const [id, d, k] of BLUE.ex) if (d === ymd) k === 1 ? on.add(id) : on.delete(id)
+  if (!on.size) {                      // timetable out of date: reuse the latest one for this weekday
+    const last = Math.max(...Object.values(BLUE.cal).map(c => +c[8]))
+    for (const [id, c] of Object.entries(BLUE.cal)) if (c[dow] && +c[8] === last) on.add(id)
+  }
+  return on
+}
+function scheduledBlue(ms) {
+  const out = [], v = 17, names = BLUE.names, S = BLUE.s
+  for (const back of [0, 1]) {         // trips after midnight belong to the previous service day
+    const d = new Date(ms - back * 86400e3)
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short' }).formatToParts(d).map(x => [x.type, x.value]))
+    const ymd = parts.year + parts.month + parts.day, dow = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].indexOf(parts.weekday)
+    const hms = chicago(ms, { hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23' }).split(':').map(Number)
+    const t = hms[0] * 3600 + hms[1] * 60 + hms[2] + (ms % 1000) / 1000 + back * 86400
+    for (const id of blueServices(ymd, dow)) for (const [k, row] of BLUE.svc[id].entries()) {
+      const inb = row[0], stops = []
+      for (let i = 1; i <= 5; i++) if (row[i] >= 0) stops.push([S[i - 1], row[i], i - 1])
+      if (inb) stops.reverse()          // in travel order
+      const t0 = stops[0][1], t1 = stops[stops.length - 1][1]
+      if (t < t0 - (inb ? 600 : 300) || t > t1 + (inb ? 150 : 600)) continue
+      let s, next
+      if (t <= t0) { s = inb ? stops[0][0] + (t0 - t) * v * .9 : 0; next = names[stops[0][2]] }   // still out in the city, or waiting at O'Hare
+      else if (t >= t1) { s = inb ? 0 : stops.at(-1)[0] + (t - t1) * v * .9; next = names[stops.at(-1)[2]] }
+      else for (let j = 0; j < stops.length - 1; j++) {
+        const [sa, ta] = stops[j], [sb, tb, ib] = stops[j + 1]
+        if (t < ta || t >= tb) continue
+        const D = Math.abs(sb - sa), dwell = Math.min(25, (tb - ta) * .2), run = Math.max(1, tb - ta - dwell)
+        const e = t - ta, vv = Math.max(v, D / run * 1.25)
+        s = e >= run ? sb : sa + Math.sign(sb - sa) * Math.min(D, hop(e / run * hopTime(D, vv), D, vv))
+        next = names[ib]; break
+      }
+      if (s == null || s > path_len() + 150) continue
+      out.push({ s, dir: inb ? -1 : 1, id: 'g' + id + k, dest: inb ? "O'Hare" : 'Forest Park', next, sched: true })
+    }
+  }
+  return out
+}
+const path_len = () => (pathAt(SIM.blue, 0), SIM.blue._len)
 function blueTrains(ms) {
+  if (BLUE) return scheduledBlue(ms)
   const path = SIM.blue; pathAt(path, 0)
   const ros = SIM.blueStops[1][1], Lp = path._len
   const out = [], hw = blueHeadway(ms) * 1000
@@ -680,7 +820,7 @@ function carList(ms) {
   for (let i = 0; i < cars.length; i++) {
     if ((i % 10) / 10 >= busy) continue
     const c = cars[i], [x, y, b] = pathAt(c.p, (c.s0 + c.v * ms / 1000) % c.L)
-    if ((x - CENTER[0]) ** 2 + (y - CENTER[1]) ** 2 > (R * 1.3) ** 2) continue
+    if ((x - CENTER[0]) ** 2 + (y - CENTER[1]) ** 2 > RC ** 2) continue
     out.push({ x, y, b, c: c.c })
   }
   return out
@@ -706,7 +846,7 @@ function drawCars(ms, night) {
     if ((i % 10) / 10 >= busy) continue
     const c = cars[i], s = (c.s0 + c.v * ms / 1000) % c.L
     const [x, y, b] = pathAt(c.p, s)
-    if ((x - CENTER[0]) ** 2 + (y - CENTER[1]) ** 2 > (R * 1.3) ** 2) continue
+    if ((x - CENTER[0]) ** 2 + (y - CENTER[1]) ** 2 > RC ** 2) continue
     const X = sx(x), Y = sy(y); if (X < -20 || Y < -20 || X > W + 20 || Y > H + 20) continue
     localTransform(x, y, b)
     ctx.fillStyle = c.c; ctx.fillRect(1.2, -2.3, 1.8, 4.6)
@@ -989,6 +1129,7 @@ async function pumpRoutes() {
   }
   setTimeout(pumpRoutes, cs ? 350 : 1500)
 }
+const LOCAL_FIELDS = new Set(['MDW', 'PWK', 'DPA', 'UGN', 'GYY', 'LOT', 'ARR', 'RFD', 'ENW', 'MKE', 'C09', 'IGQ', '06C', '3CK'])
 const ORD_PHASES = new Set(['final', 'rollout', 'taxi', 'parked', 'lineup', 'takeoff'])
 function routeOf(p) {
   const sf = p && p.flight && schedRecord(p)
@@ -996,10 +1137,19 @@ function routeOf(p) {
     const ord = { iata_code: 'ORD', municipality: 'Chicago' }, other = { iata_code: sf.code, municipality: sf.city }
     return sf.t === 'd' ? { from: ord, to: other } : { from: other, to: ord }
   }
+  // Fallback: the public route database, which often holds an old route for a reused flight number. Only trust it
+  // when it fits what the plane is actually doing.
   const r = p && p.flight ? routes.get(p.flight) : null
   if (!r) return null
-  const touches = r.from?.iata_code === 'ORD' || r.to?.iata_code === 'ORD'
-  if (!touches && (ORD_PHASES.has(p.phase) || p.arrived || p.departLogged)) return null   // stale route in the database
+  const from = r.from?.iata_code, to = r.to?.iata_code
+  const touches = from === 'ORD' || to === 'ORD', local = LOCAL_FIELDS.has(from) || LOCAL_FIELDS.has(to)
+  const near = Math.hypot(p.x - CENTER[0], p.y - CENTER[1]) < 45000
+  const arriving = p.arrived || ['final', 'rollout', 'descent'].includes(p.phase) || (near && !p.ground && p.alt < 12000 && p.vs < -300)
+  const departing = p.departLogged || ['takeoff', 'lineup'].includes(p.phase) || (near && !p.ground && p.alt < 12000 && p.vs > 300)
+  if (p.ground || ORD_PHASES.has(p.phase) || p.arrived || p.departLogged) { if (!touches) return null }
+  else if (!touches && !local && Math.hypot(p.x - CENTER[0], p.y - CENTER[1]) < 80000 && (p.alt < 12000 || (p.alt < 20000 && Math.abs(p.vs) > 500))) return null   // low, or climbing/descending, close to Chicago: it's using an airport here, not flying past
+  if (arriving && !departing && from === 'ORD' && to !== 'ORD') return null
+  if (departing && !arriving && to === 'ORD' && from !== 'ORD') return null
   return r
 }
 
@@ -1237,7 +1387,7 @@ function frame(tp) {
   screenTransform()
   ctx.fillStyle = '#e1e6ea'; ctx.fillRect(0, 0, W, H)
   drawCloudTops()
-  drawMap(t, night)
+  prof('drawMap', () => drawMap(t, night))
   drawEggs(t, night)
   drawSocks(t)
   drawCars(t, night)
@@ -1256,7 +1406,7 @@ function frame(tp) {
   if (wxState.fog > .05) { ctx.fillStyle = night > .5 ? `rgba(60,66,80,${wxState.fog * .45})` : `rgba(225,230,234,${wxState.fog * .5})`; ctx.fillRect(0, 0, W, H) }
   // city glow towards downtown Chicago (east-southeast) after dark
   if (night > .2) {
-    const gx = sx(CENTER[0] + R * 1.9), gy = sy(CENTER[1] - R * .55), gr = R * 1.6 * cam.s
+    const gx = sx(CENTER[0] + RC * 1.05), gy = sy(CENTER[1] - RC * .3), gr = RC * .8 * cam.s
     const g = ctx.createRadialGradient(gx, gy, 0, gx, gy, gr); g.addColorStop(0, `rgba(255,150,70,${.14 * night})`); g.addColorStop(1, 'rgba(255,150,70,0)')
     ctx.globalCompositeOperation = 'lighter'; ctx.fillStyle = g; ctx.fillRect(0, 0, W, H); ctx.globalCompositeOperation = 'source-over'
   }
@@ -1729,13 +1879,13 @@ canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel
 canvas.addEventListener('wheel', e => { if (mode3d && v3) return; e.preventDefault(); zoomTo(goal.s * Math.exp(-e.deltaY * (e.ctrlKey ? .01 : .0018)), e.clientX, e.clientY) }, { passive: false })
 canvas.addEventListener('dblclick', e => { if (mode3d && v3) v3.zoom(1.8); else zoomTo(goal.s * 2, e.clientX, e.clientY) })
 function zoomTo(s, px, py, instant) {
-  s = clamp(s, fitScale * .55, 8)
+  s = clamp(s, fitScale * .4, 8)
   if (!following || !selected) { const X = wx(px), Y = wy(py); goal.x = X - (px - W / 2) / s; goal.y = Y + (py - H / 2) / s }
   goal.s = s; if (instant) { cam.s = s; cam.x = goal.x; cam.y = goal.y }
   clampCam()
 }
 function clampCam() {
-  const d = Math.hypot(goal.x - CENTER[0], goal.y - CENTER[1]), m = R * 1.6
+  const d = Math.hypot(goal.x - CENTER[0], goal.y - CENTER[1]), m = RC * .8
   if (d > m) { goal.x = CENTER[0] + (goal.x - CENTER[0]) * m / d; goal.y = CENTER[1] + (goal.y - CENTER[1]) * m / d }
 }
 $('zoom-in').onclick = () => mode3d && v3 ? v3.zoom(1.6) : zoomTo(goal.s * 1.6, W / 2, H / 2)
@@ -1755,7 +1905,7 @@ function click(px, py) {
   if (p) { select(p); return }
   const [X, Y] = ground(px, py), near = (q, r) => Math.hypot(q[0] - X, q[1] - Y) < r / Math.min(zs, 1)
   for (const tr of trainsNow) if (near([tr.x, tr.y], 40)) {
-    if (tr.line === 'blue') { toast(`🚇 Blue Line to ${tr.dest === "O'Hare" ? "O'Hare" : (tr.dest || 'Forest Park')} · next stop ${tr.next}${tr.live ? '' : ' (estimated)'}`); badge('blue') }
+    if (tr.line === 'blue') { toast(`🚇 Blue Line to ${tr.dest === "O'Hare" ? "O'Hare" : (tr.dest || 'Forest Park')} · next stop ${tr.next}${tr.live ? '' : tr.sched ? ' (CTA timetable)' : ' (estimated)'}`); badge('blue') }
     else { toast(`🚝 Airport Transit System${tr.stop ? ' · stopped at ' + tr.stop : ''}. Free, every few minutes, all day.`); badge('ats') }
     return
   }
@@ -1806,6 +1956,8 @@ setInterval(tick, 5000)
   requestAnimationFrame(frame)
   await Promise.race([Promise.all([poll(), pollWeather()]), new Promise(r => setTimeout(r, 4000))])
   pumpRoutes(); pollGates(); pollEvents()
+  loadBlue()
+  fetch('city-map.json').then(r => r.json()).then(c => { CITY = c; buildCity(); v3?.addCity?.(CITY, lights.city) }).catch(e => console.warn('city map unavailable', e))
   pollCTA()
   started = true
   if (PREVIEW) document.querySelector('.intro').textContent = 'Preview: this replays a few minutes of real O\'Hare traffic on a loop. The full site runs live, with routes, photos and weather updating as you watch.'
@@ -1822,8 +1974,8 @@ async function setupView() {
   if (mode3d && !v3) {
     try {
       const mod = await import('./view3d.js')
-      v3 = mod.create({ MAP, rwys, lights, CENTER, R, inputEl: canvas, paintGround, wx: () => wxState, airlineName: k => AIRLINES[k]?.name || '',
-        groundKey: () => (wxState.groundSnow ? 'snow' : season) + Math.round(wxState.cover * 4),
+      v3 = mod.create({ MAP, rwys, lights, CENTER, R, RC, city: () => CITY, inputEl: canvas, paintGround, wx: () => wxState, airlineName: k => AIRLINES[k]?.name || '',
+        groundKey: () => (wxState.groundSnow ? 'snow' : season) + Math.round(wxState.cover * 4) + (cpaths ? 'c' : ''),
         onUserMove() { following = false; $('p-follow').setAttribute('aria-pressed', 'false'); if (tv.on) setTV(false) } })
       v3.resize(W, H); v3.home(true)
     } catch (e) { console.warn('3D view unavailable, using 2D', e); mode3d = false }
@@ -1864,7 +2016,7 @@ async function pollGates() {
     if (d && d.flights) {
       const byGate = new Map(), byNum = new Map()
       for (const f of d.flights) {
-        const g = f.gate.toUpperCase(); (byGate.get(g) || byGate.set(g, []).get(g)).push(f)
+        const g = (f.gate || '').toUpperCase(); if (g) (byGate.get(g) || byGate.set(g, []).get(g)).push(f)
         for (const k of [f.al + f.n, ...(f.cs || [])]) (byNum.get(k) || byNum.set(k, []).get(k)).push(f)
       }
       for (const l of byGate.values()) l.sort((x, y) => x.sch - y.sch)
@@ -2135,7 +2287,7 @@ function gatePlanes_(t) {
 }
 
 // handy for debugging from the console
-window.tinyord = { planes, select, show, towerLog, runwayEvents, cam, goal, v3: () => v3, gatePlanes: () => gatePlanes(now()), parkedReal,
+window.tinyord = { planes, routeOf, schedRecord, trains: () => trainsNow, select, show, towerLog, runwayEvents, cam, goal, v3: () => v3, gatePlanes: () => gatePlanes(now()), parkedReal,
   // test-only: park a row of aircraft types side by side (used to check the 3D models)
   gallery(types, x0, y0, gap = 80, hdg = 0) {
     types.forEach(([type, al], i) => {

@@ -10,6 +10,7 @@ const ORD = { lat: 41.9786, lon: -87.9048 }
 const FEED = `https://opendata.adsb.fi/api/v2/lat/${ORD.lat}/lon/${ORD.lon}/dist/25`
 const PUBLIC = path.join(__dirname, 'public')
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.json': 'application/json', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.txt': 'text/plain; charset=utf-8', '.xml': 'application/xml' }
+const gzCache = new Map()
 
 let cache = { at: 0, body: null }, inflight = null
 const lastSeen = new Map(), parked = new Map()
@@ -91,7 +92,7 @@ async function refreshGates() {
   }
   const now = Date.now()
   for (const [id, f] of flights) if (!f.sch || f.sch < now - 6 * 3600e3) flights.delete(id)
-  const list = [...flights.values()].filter(f => f.gate && f.sch < now + 14 * 3600e3)
+  const list = [...flights.values()].filter(f => f.sch < now + 14 * 3600e3)   // gateless flights too: they still give the true route
   gatesBody = zlib.gzipSync(JSON.stringify({ now, flights: list }))
   gatesAt = now
 }
@@ -208,7 +209,14 @@ http.createServer(async (req, res) => {
   fs.readFile(file, (err, buf) => {
     if (err) { res.writeHead(404); return res.end('not found') }
     // always revalidate, so a new deploy reaches everyone on their next load
-    res.writeHead(200, { 'content-type': TYPES[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-cache' })
+    const type = TYPES[path.extname(file)] || 'application/octet-stream'
+    const head = { 'content-type': type, 'cache-control': 'no-cache', 'vary': 'accept-encoding' }
+    if (buf.length > 1024 && /json|javascript|text|svg|xml/.test(type) && /\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+      let z = gzCache.get(file)
+      if (!z || z.len !== buf.length || !z.src.equals(buf)) { z = { len: buf.length, src: buf, gz: zlib.gzipSync(buf, { level: 9 }) }; gzCache.set(file, z) }
+      head['content-encoding'] = 'gzip'; res.writeHead(200, head); return res.end(z.gz)
+    }
+    res.writeHead(200, head)
     res.end(buf)
   })
 }).listen(PORT, () => console.log(`Tiny ORD on http://localhost:${PORT}`))

@@ -12,7 +12,7 @@ const ALT_K = 0.42                     // altitude is squashed so departures don
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v))
 
 export function create(api) {
-  const { MAP, rwys, lights, CENTER, R } = api
+  const { MAP, rwys, lights, CENTER, R } = api, RCITY = api.RC || R * 1.3
   const el = document.createElement('canvas')
   el.id = 'gl'
   el.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;display:block'
@@ -47,6 +47,15 @@ export function create(api) {
   ground.receiveShadow = true
   ground.position.copy(V(CENTER[0], CENTER[1]))
   scene.add(ground)
+  // the surrounding city: a wider, coarser layer underneath that the airfield layer fades into
+  const EC = RCITY * 1.06, cityCanvas = document.createElement('canvas'); cityCanvas.width = cityCanvas.height = Math.min(4096, texSize)
+  const cityTex = new THREE.CanvasTexture(cityCanvas)
+  cityTex.colorSpace = THREE.SRGBColorSpace; cityTex.anisotropy = renderer.capabilities.getMaxAnisotropy()
+  const cityGround = new THREE.Mesh(new THREE.PlaneGeometry(2 * EC, 2 * EC, 32, 32).rotateX(-Math.PI / 2), new THREE.MeshLambertMaterial({ map: cityTex, toneMapped: false, transparent: true, depthWrite: false }))
+  cityGround.receiveShadow = true; cityGround.renderOrder = -2
+  cityGround.position.copy(V(CENTER[0], CENTER[1])); cityGround.position.y = -.4
+  scene.add(cityGround)
+  ground.renderOrder = -1
   let groundKey = ''
   function paintGround() {
     const key = api.groundKey()
@@ -54,6 +63,8 @@ export function create(api) {
     groundKey = key
     api.paintGround(groundCanvas, CENTER[0], CENTER[1], E)
     groundTex.needsUpdate = true
+    api.paintGround(cityCanvas, CENTER[0], CENTER[1], EC, 'city')
+    cityTex.needsUpdate = true
   }
   // a sharper patch of ground repainted around wherever the camera is looking, for close-ups
   const DET = 900, detCanvas = document.createElement('canvas'); detCanvas.width = detCanvas.height = Math.min(2048, texSize)
@@ -260,12 +271,12 @@ export function create(api) {
     if (key === cloudKey) return
     cloudKey = key
     clouds.clear()
-    const inner = R * (1.12 - wx.cover * .1 - (wx.fog > .3 ? .08 : 0))
+    const inner = RCITY * (1.02 - wx.cover * .06 - (wx.fog > .3 ? .05 : 0))
     let s = 7; const r = () => ((s = s * 16807 % 2147483647) / 2147483647)
-    for (let i = 0; i < 360; i++) {
-      const a = r() * Math.PI * 2, t = Math.pow(r(), 1.3), d = inner * (0.97 + t * 1.5)
+    for (let i = 0; i < 520; i++) {
+      const a = r() * Math.PI * 2, t = Math.pow(r(), 1.3), d = inner * (0.97 + t * 1.1)
       const sp = new THREE.Sprite(cloudMats[(r() * 3) | 0])
-      const size = (1100 + r() * 1700) * (0.7 + t * .8)
+      const size = (1600 + r() * 2400) * (0.7 + t * .8)
       sp.scale.set(size, size * .62, 1)
       sp.position.set(CENTER[0] + Math.cos(a) * d, 60 + r() * 380 + t * 260, -(CENTER[1] + Math.sin(a) * d))
       sp.userData.a = a; sp.userData.d = d
@@ -736,7 +747,38 @@ export function create(api) {
     ;(window.tinyordProfWrap || ((n, f) => f()))('gl.render', () => renderer.render(scene, camera))
   }
   function zoom(f) { const off = camera.position.clone().sub(controls.target); off.multiplyScalar(1 / f); off.clampLength(controls.minDistance, controls.maxDistance); rig.target = controls.target.clone(); rig.pos = controls.target.clone().add(off) }
+  // city buildings (the larger ones: warehouses, offices, hotels, schools) and street lights, once loaded
+  function addCity(C, cityLights) {
+    const pos = [], nrm = [], hsh = i => { const x = Math.sin(i * 91.17) * 43758.5; return x - Math.floor(x) }
+    C.bld.forEach((a, i) => {
+      const n = (a.length - 1) / 2; if (n < 4) return
+      let A = 0; for (let k = 0; k < n; k++) { const j = (k + 1) % n; A += a[1 + 2 * k] * a[2 + 2 * j] - a[1 + 2 * j] * a[2 + 2 * k] }
+      const area = Math.abs(A) / 2
+      if (area < 900 && a[0] < 14) return
+      const h = a[0] || Math.min(16, 6 + Math.sqrt(area) * .06 + hsh(i) * 5)
+      const ring = []; for (let k = 0; k < n; k++) ring.push(new THREE.Vector2(a[1 + 2 * k], a[2 + 2 * k]))
+      if (ring[0].equals(ring[n - 1])) ring.pop()
+      if (ring.length < 3) return
+      if (A < 0) ring.reverse()
+      for (const t of THREE.ShapeUtils.triangulateShape(ring, [])) for (const k of t) { pos.push(ring[k].x, h, -ring[k].y); nrm.push(0, 1, 0) }
+      for (let k = 0; k < ring.length; k++) {
+        const p = ring[k], q = ring[(k + 1) % ring.length], dx = q.x - p.x, dy = q.y - p.y, l = Math.hypot(dx, dy) || 1, nx = dy / l, nz = dx / l
+        pos.push(p.x, 0, -p.y, q.x, 0, -q.y, q.x, h, -q.y, p.x, 0, -p.y, q.x, h, -q.y, p.x, h, -p.y)
+        for (let m = 0; m < 6; m++) nrm.push(nx, 0, nz)
+      }
+    })
+    if (pos.length) {
+      const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3))
+      const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color: 0xb4aba6, side: THREE.DoubleSide })); m.castShadow = m.receiveShadow = true; scene.add(m)
+    }
+    points(cityLights.filter(q => q[2] === 1), 0xff9a3c, 24, 8)
+    points(cityLights.filter(q => q[2] === 0), 0xffa850, 18, 7)
+    points(cityLights.filter(q => q[2] === 2), 0xffcf8a, 9, 6)
+    groundKey = ''
+  }
+
   return {
+    addCity,
     el, render, resize, project, unproject, metresPerPixel, home, zoom, controls, scene, camera, renderer,
     altOf: p => Math.max(0, p.dalt * 0.3048) * ALT_K,
     setVisible(v) { el.style.display = v ? 'block' : 'none'; controls.enabled = v },
