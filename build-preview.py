@@ -20,7 +20,7 @@ for fr in frames:
     for a in fr:
         for k in ('lat', 'lon'): a[k] = round(a[k], 5)
 json.dump({'frames': frames, 'weather': weather, 'routes': routes}, open('preview/dist/replay.json', 'w'), separators=(',', ':'))
-for f in ('app.js', 'sky.js', 'airlines.js', 'view3d.js', 'liveries3d.js', 'aircraft3d.js', 'ord-map.json', 'ord-sim.json', 'city-map.json', 'favicon.svg'):
+for f in ('app.js', 'sky.js', 'airlines.js', 'view3d.js', 'liveries3d.js', 'aircraft3d.js', 'ord-map.json', 'ord-sim.json', 'city-map.json', 'blue-schedule.json', 'favicon.svg'):
     shutil.copy('public/' + f, 'preview/dist/' + f)
 h = open('public/index.html').read()
 h = re.sub(r'<!-- GoatCounter.*?</script>\n', '', h, flags=re.S)   # the preview copy is not counted
