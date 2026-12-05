@@ -64,6 +64,32 @@ async function cached(key, ttl, url) {
   } catch (e) { console.error(e.message); return hit ? hit.body : 'null' }
 }
 
+// Optional: live routes from FlightAware AeroAPI (FLIGHTAWARE_KEY). Looked up only for the plane someone opens,
+// cached per flight, and capped per day (FA_DAILY, default 150) so a free personal account stays within its credit.
+const FA_KEY = process.env.FLIGHTAWARE_KEY, FA_DAILY = +process.env.FA_DAILY || 150
+const faMemo = new Map(); let faDay = '', faCount = 0
+async function flightAware(cs) {
+  if (!FA_KEY) return 'null'
+  const hit = faMemo.get(cs)
+  if (hit && Date.now() - hit.at < 20 * 60e3) return hit.body
+  const day = new Date().toISOString().slice(0, 10); if (day !== faDay) { faDay = day; faCount = 0 }
+  if (faCount >= FA_DAILY) return hit ? hit.body : 'null'
+  faCount++
+  try {
+    const r = await fetch(`https://aeroapi.flightaware.com/aeroapi/flights/${encodeURIComponent(cs)}?ident_type=designator&max_pages=1`, { headers: { 'x-apikey': FA_KEY, accept: 'application/json' } })
+    if (!r.ok) throw new Error('flightaware ' + r.status)
+    const d = await r.json(), ap = a => a && { iata_code: a.code_iata || a.code_icao || a.code, icao_code: a.code_icao, municipality: a.city, name: a.name }
+    const t = v => v ? Date.parse(v) : null
+    const flights = (d.flights || []).filter(f => !f.cancelled).slice(0, 6).map(f => ({
+      from: ap(f.origin), to: ap(f.destination), status: f.status,
+      out: t(f.actual_out || f.estimated_out || f.scheduled_out), off: t(f.actual_off), on: t(f.actual_on), in: t(f.actual_in || f.estimated_in || f.scheduled_in),
+    }))
+    const body = JSON.stringify({ flights })
+    faMemo.set(cs, { at: Date.now(), body }); if (faMemo.size > 2000) faMemo.delete(faMemo.keys().next().value)
+    return body
+  } catch (e) { console.error(e.message); return hit ? hit.body : 'null' }
+}
+
 // Gate assignments from O'Hare's own flight information service (the data behind flychicago.com's boards).
 // It returns a whole operating day at a time, so fetch every 10 minutes and keep a rolling store, newest wins.
 const FW = 'https://prod-flightwarehousewebservice.flychicago.com/FlightWarehouseService.svc/getflightlist'
@@ -190,6 +216,7 @@ http.createServer(async (req, res) => {
   }
   if (url.pathname === '/api/taf') return json(await cached('taf', 30 * 60e3, 'https://aviationweather.gov/api/data/taf?ids=KORD&format=json'))
   let m
+  if ((m = url.pathname.match(/^\/api\/flight\/([A-Z0-9]{2,8})$/i))) return json(await flightAware(m[1].toUpperCase()))
   if ((m = url.pathname.match(/^\/api\/route\/([A-Z0-9]{2,8})$/i))) return json(await cached('r' + m[1], 6 * 3600e3, `https://api.adsbdb.com/v0/callsign/${m[1].toUpperCase()}`))
   if ((m = url.pathname.match(/^\/api\/aircraft\/([0-9a-f]{6})$/i))) return json(await cached('a' + m[1], 24 * 3600e3, `https://api.adsbdb.com/v0/aircraft/${m[1].toLowerCase()}`))
   if (url.pathname === '/api/cta') {
