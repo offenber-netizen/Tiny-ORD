@@ -1967,7 +1967,7 @@ setInterval(tick, 5000)
   const [m, s] = await Promise.all([fetch('ord-map.json').then(r => r.json()), fetch('ord-sim.json').then(r => r.json())])
   MAP = m; SIM = s
   buildPaths(); placeSocks(); buildCars(); buildClouds(); buildGates(); buildBridges()
-  mode3d = params.get('view') !== '2d' && store.get('view', '3d') !== '2d'
+  mode3d = true                 // 3D only; the flat map remains as the fallback when WebGL isn't available
   await setupView()
   cam.s = goal.s = fitScale * .55
   goal.s = fitScale
@@ -2000,10 +2000,7 @@ async function setupView() {
   }
   if (v3) v3.setVisible(mode3d)
   canvas.style.background = mode3d ? 'transparent' : ''
-  $('view-toggle').textContent = mode3d ? '2D' : '3D'
-  $('view-toggle').setAttribute('aria-label', mode3d ? 'Switch to flat map' : 'Switch to 3D')
 }
-$('view-toggle').onclick = async () => { mode3d = !mode3d; store.set('view', mode3d ? '3d' : '2d'); await setupView(); if (mode3d && v3) v3.home(true) }
 
 // ---------------------------------------------------------------------------
 // Planes at the gates. Parked jets switch their transponders off, so the live feed barely shows them;
