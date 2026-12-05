@@ -1129,44 +1129,17 @@ async function pumpRoutes() {
   }
   setTimeout(pumpRoutes, cs ? 350 : 1500)
 }
-const LOCAL_FIELDS = new Set(['MDW', 'PWK', 'DPA', 'UGN', 'GYY', 'LOT', 'ARR', 'RFD', 'ENW', 'MKE', 'C09', 'IGQ', '06C', '3CK'])
 const ORD_PHASES = new Set(['final', 'rollout', 'taxi', 'parked', 'lineup', 'takeoff'])
-// FlightAware (when the server has a key): fetched for the plane you open, and trusted over everything else
-const faRoutes = new Map()     // callsign -> { flights } | null
-async function fetchFA(p) {
-  const cs = p.flight; if (!cs || faRoutes.has(cs) || PREVIEW) return
-  faRoutes.set(cs, null)
-  try { const d = await api('/api/flight/' + encodeURIComponent(cs)); faRoutes.set(cs, d && d.flights && d.flights.length ? d : null); if (selected === p) renderPlane(true) } catch {}
-}
-function faRoute(p) {
-  const d = p.flight && faRoutes.get(p.flight); if (!d) return null
-  const t = now(), F = d.flights
-  let f
-  if (!p.ground) f = F.find(f => f.off && !f.on) || F.find(f => f.off && f.on && t - f.on < 20 * 60e3)
-  else if (p.arrived || p.parkedReal || ['rollout'].includes(p.phase)) f = F.find(f => f.on && t - f.on < 3 * 3600e3)
-  else f = F.filter(f => !f.off && f.out && Math.abs(f.out - t) < 4 * 3600e3).sort((a, b) => Math.abs(a.out - t) - Math.abs(b.out - t))[0] || F.find(f => f.on && t - f.on < 90 * 60e3)
-  return f ? { from: f.from, to: f.to, fa: true } : null
-}
 function routeOf(p) {
-  const fa = p && faRoute(p); if (fa) return fa
   const sf = p && p.flight && schedRecord(p)
   if (sf && Math.abs(flightTime(sf) - now()) < 6 * 3600e3) {
     const ord = { iata_code: 'ORD', municipality: 'Chicago' }, other = { iata_code: sf.code, municipality: sf.city }
     return sf.t === 'd' ? { from: ord, to: other } : { from: other, to: ord }
   }
-  // Fallback: the public route database, which often holds an old route for a reused flight number. Only trust it
-  // when it fits what the plane is actually doing.
   const r = p && p.flight ? routes.get(p.flight) : null
   if (!r) return null
-  const from = r.from?.iata_code, to = r.to?.iata_code
-  const touches = from === 'ORD' || to === 'ORD', local = LOCAL_FIELDS.has(from) || LOCAL_FIELDS.has(to)
-  const near = Math.hypot(p.x - CENTER[0], p.y - CENTER[1]) < 45000
-  const arriving = p.arrived || ['final', 'rollout', 'descent'].includes(p.phase) || (near && !p.ground && p.alt < 12000 && p.vs < -300)
-  const departing = p.departLogged || ['takeoff', 'lineup'].includes(p.phase) || (near && !p.ground && p.alt < 12000 && p.vs > 300)
-  if (p.ground || ORD_PHASES.has(p.phase) || p.arrived || p.departLogged) { if (!touches) return null }
-  else if (!touches && !local && Math.hypot(p.x - CENTER[0], p.y - CENTER[1]) < 80000 && (p.alt < 12000 || (p.alt < 20000 && Math.abs(p.vs) > 500))) return null   // low, or climbing/descending, close to Chicago: it's using an airport here, not flying past
-  if (arriving && !departing && from === 'ORD' && to !== 'ORD') return null
-  if (departing && !arriving && to === 'ORD' && from !== 'ORD') return null
+  const touches = r.from?.iata_code === 'ORD' || r.to?.iata_code === 'ORD'
+  if (!touches && (ORD_PHASES.has(p.phase) || p.arrived || p.departLogged)) return null   // stale route in the database
   return r
 }
 
@@ -1573,7 +1546,6 @@ function routeLabel(p) {
 
 // plane page
 function select(p, fly) {
-  if (p && p.flight) fetchFA(p)
   if (!p) return
   selected = p; following = true
   $('p-follow').setAttribute('aria-pressed', 'true')
